@@ -1215,6 +1215,17 @@ static int ask_dest(void *ctx, const wchar_t *what) {
     return r == 1 ? OTHER_IN_GAME : r == 2 ? OTHER_IN_MODS : -1;
 }
 
+/* asked when a ReShade pack lands but ReShade isnt installed in the game folder yet */
+static int ask_reshade(void *ctx) {
+    (void)ctx;
+    int r = popup(0, L"ReShade isn't installed",
+                  L"Looks like a ReShade preset, but ReShade itself isn't in the game folder yet.\n\n"
+                  L"Press Get ReShade to open the download page, then run its installer and pick Direct3D 10/11/12.\n"
+                  L"HoofMods will install the preset into reshade-presets\\ either way, so it's ready as soon as ReShade is.",
+                  L"Get ReShade", L"Install anyway", L"Cancel");
+    return r == 1 ? 1 : r == 2 ? 0 : -1;
+}
+
 static int is_loose_file(const wchar_t *p) {
     DWORD a = GetFileAttributesW(p);
     if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return 0;
@@ -1263,7 +1274,7 @@ static void install_paths(wchar_t **paths, int n) {
             if (first_loose < 0) first_loose = i;
             continue;
         }
-        if (lib_install(&g_lib, paths[i], ask_kind, ask_dest, NULL, msg, 300)) ok++, offer_twin(msg, 300);
+        if (lib_install(&g_lib, paths[i], ask_kind, ask_dest, ask_reshade, NULL, msg, 300)) ok++, offer_twin(msg, 300);
         else fail++;
     }
     if (first_loose >= 0) {
@@ -1280,7 +1291,7 @@ static void install_paths(wchar_t **paths, int n) {
                 swprintf(to, MAX_PATH, L"%ls\\%ls", dir, file_part(paths[i]));
                 CopyFileW(paths[i], to, FALSE);
             }
-        if (lib_install(&g_lib, dir, ask_kind, ask_dest, NULL, msg, 300)) ok++, offer_twin(msg, 300);
+        if (lib_install(&g_lib, dir, ask_kind, ask_dest, ask_reshade, NULL, msg, 300)) ok++, offer_twin(msg, 300);
         else fail++;
         SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = top, .fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI};
         SHFileOperationW(&op); /* top ends w/ two nulls */

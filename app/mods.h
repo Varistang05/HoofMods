@@ -84,13 +84,16 @@ void lib_start_game(Lib *L);
 int lib_start_without_mods(Lib *L); /* next start loads no code mods (the loader deletes the flag) */
 int lib_set_bepinex(Lib *L, int on, wchar_t *err, int errn); /* turns BepInEx itself on/off (its mods stay where they are) */
 
-/* install.c: path can be a .zip, a folder or one mod file. ask() gets called if we cant tell what it is
-   (returns MK_TACK, MK_CLOTHES or minus 1 to cancel). ask_dest() is for an unknown mod kind
-   (returns OTHER_IN_GAME, OTHER_IN_MODS or minus 1 to cancel). returns 1 if it worked,
-   msg always gets a sentence for the player */
+/* install.c: path can be a .zip, a folder or one mod file.
+   ask() gets called if we cant tell tack from clothes (returns MK_TACK, MK_CLOTHES or minus 1 to cancel).
+   ask_dest() asks where an unknown mod kind should go (returns OTHER_IN_GAME, OTHER_IN_MODS or minus 1 to cancel).
+   ask_rs() gets called when a ReShade preset is dragged in but ReShade isnt installed
+   (returns 0 = install anyway, 1 = open the Get ReShade page + install anyway, minus 1 = cancel).
+   returns 1 if it worked, msg always gets a sentence for the player */
 typedef int (*AskKind)(void *ctx, const wchar_t *what);
 typedef int (*AskDest)(void *ctx, const wchar_t *what);
-int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, void *ctx, wchar_t *msg, int msgn);
+typedef int (*AskReShade)(void *ctx);
+int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, AskReShade ask_rs, void *ctx, wchar_t *msg, int msgn);
 
 /* keep out list for the loader (see loader.c): add = this file has to stay gone even if Steam Cloud
    brings it back, add = 0 takes it off the list again */

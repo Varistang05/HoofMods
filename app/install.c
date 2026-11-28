@@ -1,6 +1,8 @@
 /* installing mods from a zip, a folder or loose files */
 #include "mods.h"
+#include "release.h"
 #include "zip.h"
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -504,6 +506,84 @@ static int is_reshade_pack(Src *s) {
     return 0;
 }
 
+/* is ReShade installed already? the key files sit next to the game exe once ReShade has run */
+static int has_reshade(Lib *L) {
+    if (!L->game[0]) return 0;
+    wchar_t p[MAX_PATH];
+    const wchar_t *marks[] = {L"ReShade.ini", L"reshade-shaders", L"reshade-presets", NULL};
+    for (int i = 0; marks[i]; i++) {
+        swprintf(p, MAX_PATH, L"%ls\\%ls", L->game, marks[i]);
+        if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return 1;
+    }
+    /* ReShade's own loader is usually d3d11.dll or dxgi.dll w/ "ReShade" in its strings. check d3d11 only
+       (its what HoHB uses) and peek for the marker to be sure its ReShade, not someone else's proxy */
+    swprintf(p, MAX_PATH, L"%ls\\d3d11.dll", L->game);
+    size_t n;
+    unsigned char *d = read_disk(p, &n);
+    if (!d) return 0;
+    int found = 0;
+    for (size_t k = 0; k + 7 < n && !found; k++)
+        if (d[k] == 'R' && d[k+1] == 'e' && d[k+2] == 'S' && d[k+3] == 'h' && d[k+4] == 'a' && d[k+5] == 'd' && d[k+6] == 'e') found = 1;
+    free(d);
+    return found;
+}
+
+/* ReShade preset / shader pack install. routes into reshade-presets\<file> if the pack is just .ini presets
+   w/ no folders, or preserves the pack's own layout if it brings reshade-shaders\ or reshade-presets\ folders */
+static int install_reshade(Lib *L, Src *s, const wchar_t *pname, AskReShade ask_rs, void *ctx, wchar_t *msg, int msgn) {
+    if (!has_reshade(L) && ask_rs) {
+        int r = ask_rs(ctx);
+        if (r < 0) return swprintf(msg, msgn, L"Install cancelled."), -1;
+        if (r == 1) ShellExecuteW(NULL, L"open", HM_RESHADE_URL, NULL, NULL, SW_SHOWNORMAL);
+    }
+    if (lib_game_running()) return swprintf(msg, msgn, L"Close the game first, then try again."), 0;
+    int structured = 0;
+    for (int i = 0; i < s->n && !structured; i++)
+        if (seg_after(s->e[i].rel, L"reshade-shaders") >= 0 || seg_after(s->e[i].rel, L"reshade-presets") >= 0) structured = 1;
+    int root = common_root(s, want_any); /* strip any wrapper folder the zip has */
+    int n = 0;
+    for (int i = 0; i < s->n && n < MAX_ITEMS; i++) {
+        const wchar_t *rel = s->e[i].rel + root;
+        const wchar_t *f = file_of(rel);
+        static const wchar_t *reserved[] = {L"Horses of Hoofprint Bay.exe", L"GameAssembly.dll", L"UnityPlayer.dll",
+                                            L"baselib.dll", L"UnityCrashHandler64.exe", NULL};
+        for (int k = 0; reserved[k]; k++)
+            if (!_wcsicmp(f, reserved[k]))
+                return swprintf(msg, msgn, L"That download would overwrite the game's own %ls. HoofMods refused it.", f), 0;
+        if (structured) wcsncpy(g_items[n++], rel, MAX_PATH - 1);
+        else swprintf(g_items[n++], MAX_PATH, L"reshade-presets\\%ls", rel);
+    }
+    if (!n) return swprintf(msg, msgn, L"%ls has no files to install.", pname), 0;
+    wchar_t id[64];
+    sanitize(pname, id, 64);
+    for (int i = 0; i < s->n; i++) {
+        wchar_t dest[MAX_PATH];
+        swprintf(dest, MAX_PATH, L"%ls\\%ls", L->game, g_items[i]);
+        if (!copy_ent(s, i, dest, msg, msgn)) return 0;
+    }
+    wchar_t dir[MAX_PATH], ini[MAX_PATH], key[16];
+    swprintf(dir, MAX_PATH, L"%ls\\packages", L->data);
+    hm_mkdirs(dir);
+    swprintf(ini, MAX_PATH, L"%ls\\%ls.ini", dir, id);
+    DeleteFileW(ini);
+    WritePrivateProfileStringW(L"Package", L"Name", pname, ini);
+    swprintf(key, 16, L"%d", (int)MK_OTHER);
+    WritePrivateProfileStringW(L"Package", L"Kind", key, ini);
+    swprintf(key, 16, L"%d", OTHER_IN_GAME);
+    WritePrivateProfileStringW(L"Package", L"Dest", key, ini);
+    wchar_t cnt[16];
+    swprintf(cnt, 16, L"%d", n);
+    WritePrivateProfileStringW(L"Package", L"Items", cnt, ini);
+    for (int i = 0; i < n; i++) {
+        swprintf(key, 16, L"%d", i);
+        WritePrivateProfileStringW(L"Items", key, g_items[i], ini);
+    }
+    const wchar_t *hint = has_reshade(L) ? L"" : L" Install ReShade and the preset shows up in its Presets list.";
+    swprintf(msg, msgn, L"Installed %ls (%d file%ls, %ls).%ls", pname, n, n == 1 ? L"" : L"s",
+             structured ? L"in the game folder" : L"in reshade-presets", hint);
+    return 1;
+}
+
 /* forced_where: pass OTHER_IN_GAME or OTHER_IN_MODS to skip the popup (auto detected pack), or minus 1 to ask */
 static int install_other(Lib *L, Src *s, const wchar_t *pname, AskDest ask_dest, void *ctx, int forced_where, wchar_t *msg, int msgn) {
     int where = forced_where >= 0 ? forced_where : (ask_dest ? ask_dest(ctx, pname) : OTHER_IN_MODS);
@@ -672,7 +752,7 @@ static int install_content(Lib *L, Src *s, const wchar_t *pname, AskKind ask, vo
 
 /* ==== where it all starts ==== */
 
-int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, void *ctx, wchar_t *msg, int msgn) {
+int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, AskReShade ask_rs, void *ctx, wchar_t *msg, int msgn) {
     Src s = {0};
     msg[0] = 0;
     L->twin[0] = 0;
@@ -734,9 +814,9 @@ int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, void
     } else if (managed) {
         r = install_dlls(L, &s, pname, 1, msg, msgn);
     } else if (is_reshade_pack(&s)) {
-        /* ReShade presets / shader packs always go in the game folder next to d3d11.dll */
+        /* ReShade presets / shader packs go in the game folder. bare presets get their own reshade-presets\ folder */
         if (!L->game[0]) swprintf(msg, msgn, L"Find the game folder first, then install %ls again.", pname);
-        else r = install_other(L, &s, pname, NULL, NULL, OTHER_IN_GAME, msg, msgn);
+        else r = install_reshade(L, &s, pname, ask_rs, ctx, msg, msgn);
         if (r < 0) r = 0;
     } else {
         /* tack / clothes / language first; if nothing matched, offer a generic install so random
