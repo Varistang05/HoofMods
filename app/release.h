@@ -1,11 +1,14 @@
 #pragma once
 /* fill these in b4 uploading */
 
-#define HM_VERSION_TEXT L"1.1.6" /* change FILEVERSION and "FileVersion" in app.rc too */
+#define HM_VERSION_TEXT L"1.1.7" /* change FILEVERSION and "FileVersion" in app.rc too */
 
 /* "Whats new" popup ppl see once after updating. keep it short + human, one bullet per line.
    small stuff = just "Bug fixes and small improvements", only spell out big changes */
-#define HM_WHATS_NEW L"\x2022 HoofMods can now update itself, just press Update now when a new version is out"
+#define HM_WHATS_NEW L"\x2022 HoofMods now takes anything you drag in, even ReShade presets"
+
+/* where ppl get ReShade from. leave empty and theres no Get ReShade link */
+#define HM_RESHADE_URL L"https://reshade.me/#download"
 
 /* where ppl get new versions, the update note + popup open this. leave it empty and theres no button */
 #define HM_UPDATE_URL L"https://www.patreon.com/cw/Varistang"

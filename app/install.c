@@ -472,6 +472,91 @@ static int install_dlls(Lib *L, Src *s, const wchar_t *pname, int managed, wchar
     return 1;
 }
 
+/* every mod type HoofMods has specific handling for already matched by the time install_other runs,
+   so this one stores WHATEVER the download brought as a plain pack, in the game folder or in Mods\<id>\
+   (the player picks). files move to %LOCALAPPDATA%\HoofMods\Off\Other\<id>\ when turned off */
+/* signals its a ReShade preset/shader pack: .fx/.fxh files, a reshade-shaders folder or an ini with
+   Techniques= / ReShade markers inside. these all want to sit in the game folder next to d3d11.dll */
+static int is_reshade_pack(Src *s) {
+    for (int i = 0; i < s->n; i++) {
+        const wchar_t *x = ext_of(s->e[i].rel);
+        if (!_wcsicmp(x, L".fx") || !_wcsicmp(x, L".fxh")) return 1;
+        if (seg_after(s->e[i].rel, L"reshade-shaders") >= 0) return 1;
+        if (seg_after(s->e[i].rel, L"reshade-presets") >= 0) return 1;
+    }
+    for (int i = 0; i < s->n; i++) {
+        if (_wcsicmp(ext_of(s->e[i].rel), L".ini")) continue;
+        size_t n;
+        unsigned char *d = src_read(s, i, &n);
+        if (!d) continue;
+        char tmp[4097];
+        size_t k = n < 4096 ? n : 4096;
+        memcpy(tmp, d, k);
+        tmp[k] = 0;
+        int hit = 0;
+        /* ReShade presets use these keys, and ReShade's own files often have "ReShade" in a header comment */
+        static const char *tokens[] = {"Techniques=", "TechniqueSorting=", "EffectSearchPaths=", "TextureSearchPaths=",
+                                       "PreprocessorDefinitions=", "KeyTechnique=", "[GENERAL]", "ReShade", NULL};
+        for (int t = 0; tokens[t] && !hit; t++) hit = strstr(tmp, tokens[t]) != NULL;
+        free(d);
+        if (hit) return 1;
+    }
+    return 0;
+}
+
+/* forced_where: pass OTHER_IN_GAME or OTHER_IN_MODS to skip the popup (auto detected pack), or minus 1 to ask */
+static int install_other(Lib *L, Src *s, const wchar_t *pname, AskDest ask_dest, void *ctx, int forced_where, wchar_t *msg, int msgn) {
+    int where = forced_where >= 0 ? forced_where : (ask_dest ? ask_dest(ctx, pname) : OTHER_IN_MODS);
+    if (where < 0) return swprintf(msg, msgn, L"Install cancelled."), -1;
+    if (lib_game_running() && where == OTHER_IN_GAME) return swprintf(msg, msgn, L"Close the game first, then try again."), 0;
+    int root = common_root(s, want_any); /* strip a wrapper folder like "MyMod 1.0\" if the download has one */
+    int n = 0;
+    for (int i = 0; i < s->n && n < MAX_ITEMS; i++) {
+        const wchar_t *rel = s->e[i].rel + root;
+        /* refuse unsafe game-folder names so a pack can't overwrite the exe or the game dll */
+        if (where == OTHER_IN_GAME) {
+            const wchar_t *f = file_of(rel);
+            static const wchar_t *reserved[] = {L"Horses of Hoofprint Bay.exe", L"GameAssembly.dll", L"UnityPlayer.dll",
+                                                L"baselib.dll", L"UnityCrashHandler64.exe", NULL};
+            for (int k = 0; reserved[k]; k++)
+                if (!_wcsicmp(f, reserved[k]))
+                    return swprintf(msg, msgn, L"That download would overwrite the game's own %ls. HoofMods refused it.", f), 0;
+        }
+        wcsncpy(g_items[n++], rel, MAX_PATH - 1);
+    }
+    if (!n) return swprintf(msg, msgn, L"%ls has no files to install.", pname), 0;
+    wchar_t id[64];
+    sanitize(pname, id, 64);
+    for (int i = 0; i < s->n; i++) {
+        const wchar_t *rel = s->e[i].rel + root;
+        wchar_t dest[MAX_PATH];
+        if (where == OTHER_IN_MODS) swprintf(dest, MAX_PATH, L"%ls\\Mods\\%ls\\%ls", L->game, id, rel);
+        else swprintf(dest, MAX_PATH, L"%ls\\%ls", L->game, rel);
+        if (!copy_ent(s, i, dest, msg, msgn)) return 0;
+    }
+    /* package manifest records the relative paths and which destination they went to */
+    wchar_t dir[MAX_PATH], ini[MAX_PATH], key[16];
+    swprintf(dir, MAX_PATH, L"%ls\\packages", L->data);
+    hm_mkdirs(dir);
+    swprintf(ini, MAX_PATH, L"%ls\\%ls.ini", dir, id);
+    DeleteFileW(ini);
+    WritePrivateProfileStringW(L"Package", L"Name", pname, ini);
+    swprintf(key, 16, L"%d", (int)MK_OTHER);
+    WritePrivateProfileStringW(L"Package", L"Kind", key, ini);
+    swprintf(key, 16, L"%d", where);
+    WritePrivateProfileStringW(L"Package", L"Dest", key, ini);
+    wchar_t cnt[16];
+    swprintf(cnt, 16, L"%d", n);
+    WritePrivateProfileStringW(L"Package", L"Items", cnt, ini);
+    for (int i = 0; i < n; i++) {
+        swprintf(key, 16, L"%d", i);
+        WritePrivateProfileStringW(L"Items", key, g_items[i], ini);
+    }
+    swprintf(msg, msgn, L"Installed %ls (%d file%ls, %ls).", pname, n, n == 1 ? L"" : L"s",
+             where == OTHER_IN_MODS ? L"in Mods" : L"in the game folder");
+    return 1;
+}
+
 static int content_kind_hint(const wchar_t *rel) {
     if (folder_has(rel, L"language") || seg_after(rel, L"lang") >= 0) return MK_LANGUAGE;
     if (folder_has(rel, L"cloth")) return MK_CLOTHES;
@@ -587,7 +672,7 @@ static int install_content(Lib *L, Src *s, const wchar_t *pname, AskKind ask, vo
 
 /* ==== where it all starts ==== */
 
-int lib_install(Lib *L, const wchar_t *path, AskKind ask, void *ctx, wchar_t *msg, int msgn) {
+int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, void *ctx, wchar_t *msg, int msgn) {
     Src s = {0};
     msg[0] = 0;
     L->twin[0] = 0;
@@ -648,10 +733,19 @@ int lib_install(Lib *L, const wchar_t *path, AskKind ask, void *ctx, wchar_t *ms
         r = install_dlls(L, &s, pname, 0, msg, msgn);
     } else if (managed) {
         r = install_dlls(L, &s, pname, 1, msg, msgn);
+    } else if (is_reshade_pack(&s)) {
+        /* ReShade presets / shader packs always go in the game folder next to d3d11.dll */
+        if (!L->game[0]) swprintf(msg, msgn, L"Find the game folder first, then install %ls again.", pname);
+        else r = install_other(L, &s, pname, NULL, NULL, OTHER_IN_GAME, msg, msgn);
+        if (r < 0) r = 0;
     } else {
+        /* tack / clothes / language first; if nothing matched, offer a generic install so random
+           game-folder files or anything HoofMods doesn't recognize still works */
         r = install_content(L, &s, pname, ask, ctx, msg, msgn);
-        if (r == 0 && !msg[0])
-            swprintf(msg, msgn, L"HoofMods couldn't tell what kind of mod %ls is. No files were changed.", pname);
+        if (r == 0 && !msg[0]) {
+            if (!L->game[0]) swprintf(msg, msgn, L"Find the game folder first, then install %ls again.", pname);
+            else r = install_other(L, &s, pname, ask_dest, ctx, -1, msg, msgn);
+        }
         if (r < 0) r = 0;
     }
     if (s.is_zip) zip_close(&s.zip);

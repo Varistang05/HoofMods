@@ -58,7 +58,7 @@ static void apply_theme(void) {
 
 enum { H_TOGGLE, H_ROW, H_REMOVE, H_FOLDER, H_INSTALL, H_FINDGAME, H_REFRESH, H_START, H_ADD,
        H_BACK, H_CFGLIST, H_CFGOPEN, H_CFG_TOGGLE, H_CFG_PREV, H_CFG_NEXT, H_CFG_EDIT,
-       H_LOOK, H_THEME, H_ZOOM, H_TEXTURE, H_PICK, H_POP, H_UPDATE, H_GETBEP, H_NOMODS, H_BEPSW, H_PROBS, H_REPORT, H_FOLDERS,
+       H_LOOK, H_THEME, H_ZOOM, H_TEXTURE, H_PICK, H_POP, H_UPDATE, H_GETBEP, H_GETRS, H_NOMODS, H_BEPSW, H_PROBS, H_REPORT, H_FOLDERS,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE };
 typedef struct { RECT r, full; int type, arg, in_list; } Hit; /* r = the part you can see, full = the whole thing (might be scrolled away) */
 
@@ -335,6 +335,7 @@ static const wchar_t *EMPTY_HINT[MK_COUNT] = {
     L"No custom tack yet. Drag a tack download (.zip) onto this window to install it.",
     L"No custom clothes yet.",
     L"No custom language files yet.",
+    L"Nothing here yet. Drag anything HoofMods doesn't recognize (like a ReShade preset) and it lands here.",
 };
 
 static void section_head(HDC dc, int px, int *y, int pw, const wchar_t *title) {
@@ -818,6 +819,14 @@ static void paint(HDC wdc) {
                 hit_add(sx, fy, sw, (int)(26 * s), H_CFGLIST, 0);
                 links_x = sx;
             }
+            if (k == MK_OTHER) {
+                const wchar_t *gl = L"Get ReShade \x2192";
+                int gw = text_w(dc, fSmall, gl) + (int)(8 * s), gx = fx - gw - (int)(16 * s);
+                hov = hovered(gx, fy, gw, (int)(26 * s));
+                text(dc, fSmall, hov ? C_INK : C_FADED, gx, fy, gw, (int)(26 * s), gl, DT_RIGHT | DT_VCENTER);
+                hit_add(gx, fy, gw, (int)(26 * s), H_GETRS, 0);
+                links_x = gx;
+            }
         }
         text(dc, fHead, C_INK, px, y, links_x - px - (int)(10 * s), headh, buf, DT_LEFT | DT_VCENTER);
         /* ink line under the heading */
@@ -1194,6 +1203,18 @@ static int ask_kind(void *ctx, const wchar_t *what) {
     return r == 1 ? MK_TACK : r == 2 ? MK_CLOTHES : -1;
 }
 
+/* asked when HoofMods doesnt know what kind of mod this is (reshade preset, misc game folder files, etc.) */
+static int ask_dest(void *ctx, const wchar_t *what) {
+    (void)ctx;
+    wchar_t q[500];
+    swprintf(q, 500,
+             L"HoofMods doesn't know what kind of mod \x201C%ls\x201D is.\n\n"
+             L"Install it straight into the game folder (works for things like ReShade presets that need to sit next to the game), or keep it tucked away in Mods\\%ls\\?",
+             what, what);
+    int r = popup(0, L"Where should this go?", q, L"Game folder", L"Mods folder", L"Cancel");
+    return r == 1 ? OTHER_IN_GAME : r == 2 ? OTHER_IN_MODS : -1;
+}
+
 static int is_loose_file(const wchar_t *p) {
     DWORD a = GetFileAttributesW(p);
     if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return 0;
@@ -1242,7 +1263,7 @@ static void install_paths(wchar_t **paths, int n) {
             if (first_loose < 0) first_loose = i;
             continue;
         }
-        if (lib_install(&g_lib, paths[i], ask_kind, NULL, msg, 300)) ok++, offer_twin(msg, 300);
+        if (lib_install(&g_lib, paths[i], ask_kind, ask_dest, NULL, msg, 300)) ok++, offer_twin(msg, 300);
         else fail++;
     }
     if (first_loose >= 0) {
@@ -1259,7 +1280,7 @@ static void install_paths(wchar_t **paths, int n) {
                 swprintf(to, MAX_PATH, L"%ls\\%ls", dir, file_part(paths[i]));
                 CopyFileW(paths[i], to, FALSE);
             }
-        if (lib_install(&g_lib, dir, ask_kind, NULL, msg, 300)) ok++, offer_twin(msg, 300);
+        if (lib_install(&g_lib, dir, ask_kind, ask_dest, NULL, msg, 300)) ok++, offer_twin(msg, 300);
         else fail++;
         SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = top, .fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI};
         SHFileOperationW(&op); /* top ends w/ two nulls */
@@ -1446,6 +1467,7 @@ static void activate(int h) {
     case H_LOOK: go_page(3); break;
     case H_UPDATE: ask_update(); break;
     case H_GETBEP: ShellExecuteW(NULL, L"open", L"https://builds.bepinex.dev/projects/bepinex_be/793/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.793%2Bdbc82f0.zip", NULL, NULL, SW_SHOWNORMAL); break;
+    case H_GETRS: if (HM_RESHADE_URL[0]) ShellExecuteW(NULL, L"open", HM_RESHADE_URL, NULL, NULL, SW_SHOWNORMAL); break;
     case H_WIN_MIN: ShowWindow(g_wnd, SW_MINIMIZE); break;
     case H_WIN_MAX: ShowWindow(g_wnd, IsZoomed(g_wnd) ? SW_RESTORE : SW_MAXIMIZE); break;
     case H_WIN_CLOSE: PostMessageW(g_wnd, WM_CLOSE, 0, 0); break;

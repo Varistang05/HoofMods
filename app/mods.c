@@ -17,9 +17,9 @@ static void loader_source(wchar_t *out) {
     wcscat(out, L"loader\\" LOADER_FILE);
 }
 
-const wchar_t *KIND_TITLE[MK_COUNT] = {L"Code mods", L"BepInEx mods", L"Tack", L"Clothes", L"Language"};
-const wchar_t *KIND_ITEM[MK_COUNT] = {L"code mod", L"BepInEx plugin", L"tack item", L"clothing item", L"language file"};
-static const wchar_t *CONTENT_DIR[MK_COUNT] = {0, 0, L"Tack", L"Clothes", L"Language"};
+const wchar_t *KIND_TITLE[MK_COUNT] = {L"Code mods", L"BepInEx mods", L"Tack", L"Clothes", L"Language", L"Other mods"};
+const wchar_t *KIND_ITEM[MK_COUNT] = {L"code mod", L"BepInEx plugin", L"tack item", L"clothing item", L"language file", L"file"};
+static const wchar_t *CONTENT_DIR[MK_COUNT] = {0, 0, L"Tack", L"Clothes", L"Language", 0};
 
 static int exists(const wchar_t *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 static int is_dir(const wchar_t *p) {
@@ -595,6 +595,16 @@ static void free_packages(Lib *L) {
     L->npkgs = 0;
 }
 
+/* where an item of a MK_OTHER pack lives, either in the game (on) or in the off stash (off) */
+static void other_item_path(Lib *L, const Pkg *P, int i, int on, wchar_t *out) {
+    if (on) {
+        if (P->dest == OTHER_IN_MODS) swprintf(out, MAX_PATH, L"%ls\\Mods\\%ls\\%ls", L->game, P->id, P->items[i]);
+        else swprintf(out, MAX_PATH, L"%ls\\%ls", L->game, P->items[i]);
+    } else {
+        swprintf(out, MAX_PATH, L"%ls\\Off\\Other\\%ls\\%ls", L->data, P->id, P->items[i]);
+    }
+}
+
 static void load_packages(Lib *L) {
     free_packages(L);
     wchar_t pat[MAX_PATH], ini[MAX_PATH];
@@ -617,6 +627,39 @@ static void load_packages(Lib *L) {
         GetPrivateProfileStringW(L"Package", L"Name", P->id, P->name, 128, ini);
         P->kind = kind;
         P->items = calloc(cnt, sizeof *P->items);
+        if (kind == MK_OTHER) {
+            /* MK_OTHER packs track relative file paths, not Mod ids. the pack row IS the mod,
+               no hidden siblings. "on" = files are in the game (or Mods\<id>\), "off" = in Off\Other\<id>\ */
+            P->dest = GetPrivateProfileIntW(L"Package", L"Dest", OTHER_IN_GAME, ini);
+            int on_n = 0, off_n = 0;
+            for (int k = 0; k < cnt; k++) {
+                wchar_t key[16];
+                swprintf(key, 16, L"%d", k);
+                GetPrivateProfileStringW(L"Items", key, L"", P->items[P->nitems], MAX_PATH, ini);
+                if (!P->items[P->nitems][0]) continue;
+                wchar_t p[MAX_PATH];
+                other_item_path(L, P, P->nitems, 1, p);
+                if (exists(p)) on_n++;
+                other_item_path(L, P, P->nitems, 0, p);
+                if (exists(p)) off_n++;
+                P->nitems++;
+            }
+            if (!on_n && !off_n) { /* every file is gone, forget the pack */
+                free(P->items);
+                DeleteFileW(ini);
+                continue;
+            }
+            int enabled = on_n >= off_n;
+            Mod *row = add(L, MK_OTHER, P->id, enabled);
+            row->pkg = L->npkgs;
+            row->count = P->nitems;
+            wcsncpy(row->name, P->name, 127);
+            swprintf(row->info, 256, L"%d file%ls%ls",
+                     P->nitems, P->nitems == 1 ? L"" : L"s",
+                     P->dest == OTHER_IN_MODS ? L", in Mods" : L", in the game folder");
+            L->npkgs++;
+            continue;
+        }
         int members = 0, on = 0, first = -1;
         for (int k = 0; k < cnt; k++) {
             wchar_t key[16];
@@ -1185,7 +1228,7 @@ static int move_item(const wchar_t *from, const wchar_t *to_dir, const wchar_t *
 
 int lib_set_enabled(Lib *L, int i, int on, wchar_t *err, int errn) {
     Mod *m = &L->mods[i];
-    if (m->pkg >= 0 && !m->hidden) { /* pack row: switch every item in it */
+    if (m->pkg >= 0 && !m->hidden && m->kind != MK_OTHER) { /* pack row: switch every item in it */
         int ok = 1;
         for (int j = 0; j < L->n; j++)
             if (L->mods[j].hidden && L->mods[j].pkg == m->pkg && !lib_set_enabled(L, j, on, err, errn)) ok = 0;
@@ -1213,6 +1256,36 @@ int lib_set_enabled(Lib *L, int i, int on, wchar_t *err, int errn) {
         swprintf(from, MAX_PATH, L"%ls\\%ls", a, m->id);
         if (!move_item(from, b, m->id, err, errn)) return 0;
         break;
+    case MK_OTHER: {
+        if (m->pkg < 0) {
+            swprintf(err, errn, L"The file list for %ls is missing.", m->name);
+            return 0;
+        }
+        Pkg *P = &L->pkgs[m->pkg];
+        int ok = 1;
+        for (int k = 0; k < P->nitems; k++) {
+            wchar_t to[MAX_PATH], to_dir[MAX_PATH];
+            other_item_path(L, P, k, m->enabled, from);
+            other_item_path(L, P, k, on, to);
+            if (!exists(from)) continue; /* already moved or deleted by hand, skip */
+            wcscpy(to_dir, to);
+            wchar_t *sl = wcsrchr(to_dir, L'\\');
+            const wchar_t *fn = sl ? sl + 1 : to_dir;
+            if (sl) *sl = 0;
+            if (!move_item(from, to_dir, fn, err, errn)) {
+                ok = 0;
+                continue;
+            }
+            /* Steam Cloud only syncs the game's own folders, no keep-out needed for the game folder dest */
+            if (P->dest == OTHER_IN_MODS) {
+                wchar_t gp[MAX_PATH];
+                swprintf(gp, MAX_PATH, L"%ls\\Mods\\%ls\\%ls", L->game, P->id, P->items[k]);
+                hm_keepout(L, gp, !on);
+            }
+        }
+        if (!ok) return 0;
+        break;
+    }
     default: {
         static wchar_t files[64][MAX_PATH];
         content_dir(L, m->kind, m->enabled, a);
@@ -1289,6 +1362,26 @@ static int remove_item(Lib *L, Mod *m, wchar_t *err, int errn) {
     case MK_BEPINEX:
         swprintf(list[n++], MAX_PATH, L"%ls\\BepInEx\\%ls\\%ls", L->game, m->enabled ? L"plugins" : L"HoofMods_off", m->id);
         break;
+    case MK_OTHER: {
+        if (m->pkg < 0) {
+            swprintf(err, errn, L"The file list for %ls is missing.", m->name);
+            return 0;
+        }
+        Pkg *P = &L->pkgs[m->pkg];
+        if (P->dest == OTHER_IN_MODS) {
+            if (m->enabled) swprintf(list[n++], MAX_PATH, L"%ls\\Mods\\%ls", L->game, P->id);
+            else swprintf(list[n++], MAX_PATH, L"%ls\\Off\\Other\\%ls", L->data, P->id);
+        } else {
+            for (int k = 0; k < P->nitems && n < 64; k++) {
+                other_item_path(L, P, k, m->enabled, list[n]);
+                if (exists(list[n])) n++;
+            }
+            wchar_t stash[MAX_PATH];
+            swprintf(stash, MAX_PATH, L"%ls\\Off\\Other\\%ls", L->data, P->id);
+            if (exists(stash) && n < 64) wcscpy(list[n++], stash);
+        }
+        break;
+    }
     default:
         content_dir(L, m->kind, m->enabled, a);
         nf = item_files(a, m->id, files, 64);
@@ -1318,8 +1411,12 @@ int lib_uninstall(Lib *L, int i, wchar_t *err, int errn) {
     Mod *m = &L->mods[i];
     if (m->pkg >= 0 && !m->hidden) {
         int ok = 1;
-        for (int j = 0; j < L->n; j++)
-            if (L->mods[j].hidden && L->mods[j].pkg == m->pkg && !remove_item(L, &L->mods[j], err, errn)) ok = 0;
+        if (m->kind == MK_OTHER) { /* the pack row owns the files, no hidden siblings */
+            if (!remove_item(L, m, err, errn)) ok = 0;
+        } else {
+            for (int j = 0; j < L->n; j++)
+                if (L->mods[j].hidden && L->mods[j].pkg == m->pkg && !remove_item(L, &L->mods[j], err, errn)) ok = 0;
+        }
         if (ok) {
             wchar_t ini[MAX_PATH];
             swprintf(ini, MAX_PATH, L"%ls\\packages\\%ls.ini", L->data, L->pkgs[m->pkg].id);
@@ -1522,6 +1619,7 @@ void lib_open_folder(Lib *L, ModKind k) {
     wchar_t p[MAX_PATH];
     if (k == MK_DLL) swprintf(p, MAX_PATH, L"%ls\\Mods", L->game);
     else if (k == MK_BEPINEX) swprintf(p, MAX_PATH, L"%ls\\BepInEx\\plugins", L->game);
+    else if (k == MK_OTHER) wcscpy(p, L->game); /* lives all over the game folder, open its root */
     else content_dir(L, k, 1, p);
     mkdirs(p);
     ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);

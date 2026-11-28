@@ -1,7 +1,10 @@
 #pragma once
 #include <windows.h>
 
-typedef enum { MK_DLL, MK_BEPINEX, MK_TACK, MK_CLOTHES, MK_LANGUAGE, MK_COUNT } ModKind;
+typedef enum { MK_DLL, MK_BEPINEX, MK_TACK, MK_CLOTHES, MK_LANGUAGE, MK_OTHER, MK_COUNT } ModKind;
+
+/* for MK_OTHER packs, where the files landed (any other kind ignores it) */
+typedef enum { OTHER_IN_GAME = 0, OTHER_IN_MODS = 1 } OtherDest;
 
 typedef struct {
     ModKind kind;
@@ -23,6 +26,7 @@ typedef struct {
     ModKind kind;
     int nitems;
     wchar_t (*items)[MAX_PATH];
+    int dest; /* OtherDest, only for MK_OTHER */
 } Pkg;
 
 /* smth that went wrong w/ a mod, in plain words for the player */
@@ -81,9 +85,12 @@ int lib_start_without_mods(Lib *L); /* next start loads no code mods (the loader
 int lib_set_bepinex(Lib *L, int on, wchar_t *err, int errn); /* turns BepInEx itself on/off (its mods stay where they are) */
 
 /* install.c: path can be a .zip, a folder or one mod file. ask() gets called if we cant tell what it is
-   (returns MK_TACK, MK_CLOTHES or minus 1 to cancel). returns 1 if it worked, msg always gets a sentence for the player */
+   (returns MK_TACK, MK_CLOTHES or minus 1 to cancel). ask_dest() is for an unknown mod kind
+   (returns OTHER_IN_GAME, OTHER_IN_MODS or minus 1 to cancel). returns 1 if it worked,
+   msg always gets a sentence for the player */
 typedef int (*AskKind)(void *ctx, const wchar_t *what);
-int lib_install(Lib *L, const wchar_t *path, AskKind ask, void *ctx, wchar_t *msg, int msgn);
+typedef int (*AskDest)(void *ctx, const wchar_t *what);
+int lib_install(Lib *L, const wchar_t *path, AskKind ask, AskDest ask_dest, void *ctx, wchar_t *msg, int msgn);
 
 /* keep out list for the loader (see loader.c): add = this file has to stay gone even if Steam Cloud
    brings it back, add = 0 takes it off the list again */
