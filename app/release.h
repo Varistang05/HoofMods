@@ -3,8 +3,7 @@
 
 #define HM_VERSION_TEXT L"1.1.8" /* change FILEVERSION and "FileVersion" in app.rc too */
 
-/* "Whats new" popup ppl see once after updating. keep it short + human, one bullet per line.
-   small stuff = just "Bug fixes and small improvements", only spell out big changes */
+/* "Whats new" popup ppl see once after updating, one bullet per line */
 #define HM_WHATS_NEW L"\x2022 Bug fixes and small improvements"
 
 /* where ppl get ReShade from. leave empty and theres no Get ReShade link */
