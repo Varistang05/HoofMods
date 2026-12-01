@@ -746,7 +746,12 @@ static int install_content(Lib *L, Src *s, const wchar_t *pname, AskKind ask, vo
         swprintf(msg, msgn, L"Installed %ls (%d %ls%ls).", pname, nitems, KIND_ITEM[kind], nitems == 1 ? L"" : L"s");
     } else
         swprintf(msg, msgn, L"Installed %ls (%d items).", pname, nitems);
-    if (lib_game_running()) wcscat(msg, L" Restart the game to see it.");
+    if (lib_game_running()) {
+        int live = 1;
+        for (int k = 0; k < nitems; k++)
+            if (!lib_live(L, kinds[k])) live = 0;
+        wcscat(msg, live ? L" It shows up in the game in a few seconds." : L" Restart the game to see it.");
+    }
     return 1;
 }
 

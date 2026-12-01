@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #define GAME_DIR L"HorsesOfHoofprintBay"
 #define GAME_EXE L"Horses of Hoofprint Bay.exe"
@@ -20,6 +21,21 @@ static void loader_source(wchar_t *out) {
 const wchar_t *KIND_TITLE[MK_COUNT] = {L"Code mods", L"BepInEx mods", L"Tack", L"Clothes", L"Language", L"Other mods"};
 const wchar_t *KIND_ITEM[MK_COUNT] = {L"code mod", L"BepInEx plugin", L"tack item", L"clothing item", L"language file", L"file"};
 static const wchar_t *CONTENT_DIR[MK_COUNT] = {0, 0, L"Tack", L"Clothes", L"Language", 0};
+
+const wchar_t *CAT_TITLE[CAT_COUNT] = {L"All mods", L"Horses", L"Rider", L"Farm", L"Gameplay", L"Graphics",
+                                       L"Tack", L"Clothes", L"Language", L"Other"};
+const wchar_t *CAT_HINT[CAT_COUNT] = {
+    L"Everything you have installed",
+    L"Breeding, coats, care and everything about your horses",
+    L"Your rider, outfits and the wardrobe",
+    L"Seasons, the farm, money and the world around you",
+    L"Controllers, menus and quality of life",
+    L"ReShade, presets and how the game looks",
+    L"Saddles, pads, bridles and more for your horses",
+    L"Outfits for your rider",
+    L"Translations for the game",
+    L"Anything else HoofMods doesn't know",
+};
 
 static int exists(const wchar_t *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 static int is_dir(const wchar_t *p) {
@@ -605,6 +621,48 @@ static void other_item_path(Lib *L, const Pkg *P, int i, int on, wchar_t *out) {
     }
 }
 
+/* download names like "OutToPasture 1.0.3 70 1.0.3" (name, versions + a site number) get shown as just "OutToPasture".
+   only kicks in if theres a version looking word, so smth like "Jumping Pads 2" stays like it is */
+static int is_ver_word(const wchar_t *w, size_t n) {
+    size_t i = 0;
+    if (n && (w[0] == L'v' || w[0] == L'V')) i = 1;
+    int dots = 0, digits = 0;
+    for (; i < n; i++) {
+        if (w[i] == L'.') dots++;
+        else if (iswdigit(w[i])) digits++;
+        else return 0;
+    }
+    return digits && (dots || w[0] == L'v' || w[0] == L'V');
+}
+
+void hm_tidy_name(wchar_t *name) {
+    wchar_t out[128] = L"";
+    int found = 0;
+    for (const wchar_t *p = name; *p;) {
+        while (*p == L' ') p++;
+        const wchar_t *e = p;
+        while (*e && *e != L' ') e++;
+        if (e == p) break;
+        if (is_ver_word(p, e - p)) found = 1;
+        else if (wcslen(out) + (e - p) + 2 < 128) {
+            if (out[0]) wcscat(out, L" ");
+            wcsncat(out, p, e - p);
+        }
+        p = e;
+    }
+    if (!found || !out[0]) return;
+    /* leftover plain numbers at the end were the site number */
+    for (wchar_t *sp; (sp = wcsrchr(out, L' '));) {
+        const wchar_t *w = sp + 1;
+        int num = *w != 0;
+        for (; *w; w++)
+            if (!iswdigit(*w)) num = 0;
+        if (!num) break;
+        *sp = 0;
+    }
+    wcscpy(name, out);
+}
+
 static void load_packages(Lib *L) {
     free_packages(L);
     wchar_t pat[MAX_PATH], ini[MAX_PATH];
@@ -625,6 +683,7 @@ static void load_packages(Lib *L) {
         wchar_t *dot = wcsrchr(P->id, L'.');
         if (dot) *dot = 0;
         GetPrivateProfileStringW(L"Package", L"Name", P->id, P->name, 128, ini);
+        hm_tidy_name(P->name);
         P->kind = kind;
         P->items = calloc(cnt, sizeof *P->items);
         if (kind == MK_OTHER) {
@@ -698,18 +757,124 @@ static void load_packages(Lib *L) {
 
 static int cmp_mod(const void *a, const void *b) {
     const Mod *x = a, *y = b;
-    if (x->kind != y->kind) return x->kind - y->kind;
+    if (x->cat != y->cat) return x->cat - y->cat;
     return _wcsicmp(x->name, y->name);
+}
+
+/* ==== sorting mods into tabs ==== */
+
+/* lowercase w/o spaces, so "Quick Groom Mod" and "QuickGroomMod" look the same */
+static void squash(const wchar_t *in, wchar_t *out, int n) {
+    int k = 0;
+    for (; *in && k < n - 1; in++)
+        if (*in != L' ' && *in != L'_' && *in != L'.') out[k++] = towlower(*in);
+    out[k] = 0;
+}
+
+static int has_any(const wchar_t *t, const wchar_t *const *words) {
+    for (; *words; words++)
+        if (wcsstr(t, *words)) return 1;
+    return 0;
+}
+
+/* ppl can write Category=Horses (or Rider, World, Gameplay, Graphics) in their mod.ini */
+static int cat_from_word(const wchar_t *w) {
+    wchar_t t[64];
+    squash(w, t, 64);
+    if (!t[0]) return -1;
+    for (int c = CAT_FIRST_PICK; c <= CAT_LAST_PICK; c++) {
+        wchar_t ct[64];
+        squash(CAT_TITLE[c], ct, 64);
+        if (!wcsncmp(ct, t, wcslen(t))) return c;
+    }
+    return -1;
+}
+
+static int guess_category(Lib *L, const Mod *m) {
+    switch (m->kind) {
+    case MK_TACK: return CAT_TACK;
+    case MK_CLOTHES: return CAT_CLOTHES;
+    case MK_LANGUAGE: return CAT_LANGUAGE;
+    default: break;
+    }
+    wchar_t t[300];
+    squash(m->name, t, 200);
+    if (m->kind == MK_DLL && m->id[0] != L'@' && L->game[0]) { /* the mods own say first */
+        wchar_t ini[MAX_PATH], w[64];
+        swprintf(ini, MAX_PATH, L"%ls\\Mods\\%ls\\mod.ini", L->game, m->id);
+        GetPrivateProfileStringW(L"Mod", L"Category", L"", w, 64, ini);
+        int c = cat_from_word(w);
+        if (c >= 0) return c;
+        GetPrivateProfileStringW(L"Mod", L"Description", L"", w, 64, ini);
+        wchar_t d[64];
+        squash(w, d, 64);
+        wcsncat(t, d, 299 - wcslen(t));
+    }
+    /* mods we know, where the name alone would fool the word check (StickHorse has "horse" in it) */
+    static const struct { const wchar_t *name; int cat; } known[] = {
+        {L"stickhorse", CAT_GAMEPLAY}, {L"busystud", CAT_HORSES}, {L"qolfeatures", CAT_GAMEPLAY}, {L"reshade", CAT_GRAPHICS},
+        {L"wardrobeandtackoverhaul", CAT_RIDER},
+    };
+    for (int i = 0; i < (int)(sizeof known / sizeof known[0]); i++)
+        if (wcsstr(t, known[i].name)) return known[i].cat;
+    static const wchar_t *const graphics[] = {L"reshade", L"shader", L"preset", L"graphic", L"lighting", L"visual", L"texture", L"filter", L"fps", 0};
+    static const wchar_t *const rider[] = {L"rider", L"player", L"wardrobe", L"outfit", L"character", L"avatar", L"hairstyle", 0};
+    static const wchar_t *const horses[] = {L"horse", L"foal", L"breed", L"stud", L"stallion", L"mare", L"pony", L"coat", L"paint", L"pedigree",
+                                            L"palette", L"pregnan", L"groom", L"pasture", L"gene", L"vet", L"medical", L"farrier", L"feed", L"trust", 0};
+    static const wchar_t *const world[] = {L"season", L"weather", L"world", L"farm", L"barn", L"yard", L"money", L"shop", L"prize",
+                                           L"sponsor", L"town", L"trail", L"compet", L"calendar", L"bay", 0};
+    if (has_any(t, graphics)) return CAT_GRAPHICS;
+    if (has_any(t, rider)) return CAT_RIDER;
+    if (has_any(t, horses)) return CAT_HORSES;
+    if (has_any(t, world)) return CAT_WORLD;
+    return m->kind == MK_OTHER ? CAT_OTHER : CAT_GAMEPLAY;
+}
+
+/* where the player moved it themselves wins. app.ini [Category] <kind>|<id>=<tab> */
+static void cat_key(const Mod *m, wchar_t *out) { swprintf(out, MAX_PATH + 8, L"%d|%ls", (int)m->kind, m->id); }
+
+static void sort_categories(Lib *L) {
+    wchar_t ini[MAX_PATH];
+    swprintf(ini, MAX_PATH, L"%ls\\app.ini", L->data);
+    for (int i = 0; i < L->n; i++) {
+        Mod *m = &L->mods[i];
+        wchar_t key[MAX_PATH + 8];
+        cat_key(m, key);
+        int c = GetPrivateProfileIntW(L"Category", key, -1, ini);
+        m->cat_set = (m->kind == MK_DLL || m->kind == MK_BEPINEX || m->kind == MK_OTHER) && c >= CAT_FIRST_PICK && c <= CAT_LAST_PICK;
+        m->cat = m->cat_set ? c : guess_category(L, m);
+    }
+}
+
+void lib_set_category(Lib *L, int i, int cat) {
+    if (i < 0 || i >= L->n) return;
+    Mod *m = &L->mods[i];
+    wchar_t ini[MAX_PATH], key[MAX_PATH + 8], v[16];
+    swprintf(ini, MAX_PATH, L"%ls\\app.ini", L->data);
+    cat_key(m, key);
+    if (cat < CAT_FIRST_PICK || cat > CAT_LAST_PICK) {
+        WritePrivateProfileStringW(L"Category", key, NULL, ini);
+        m->cat_set = 0;
+        m->cat = guess_category(L, m);
+    } else {
+        swprintf(v, 16, L"%d", cat);
+        WritePrivateProfileStringW(L"Category", key, v, ini);
+        m->cat_set = 1;
+        m->cat = cat;
+    }
+    qsort(L->mods, L->n, sizeof(Mod), cmp_mod);
 }
 
 static void detect_loader(Lib *L) {
     wchar_t p[MAX_PATH];
     swprintf(p, MAX_PATH, L"%ls\\" LOADER_FILE, L->game);
     L->loader = 0;
+    L->live = 0;
     DWORD n;
     char *t = slurp(p, 64u << 20, &n);
     if (!t) return;
     L->loader = memfind(t, n, "HoofMods_Version") ? 1 : 2; /* 2: another mod uses that name, never overwrite it */
+    L->live = L->loader == 1 && memfind(t, n, "HoofModsInGame"); /* only the newer loader has this (its mutex name) */
     if (L->loader == 1) { /* ours, but is it the same one that came w/ this app? */
         wchar_t src[MAX_PATH];
         loader_source(src);
@@ -1201,6 +1366,7 @@ void lib_scan(Lib *L) {
     load_packages(L);
     flag_twins(L);
     find_problems(L);
+    sort_categories(L);
     qsort(L->mods, L->n, sizeof(Mod), cmp_mod);
     if (L->game[0]) {
         wchar_t ini[MAX_PATH];
@@ -1587,6 +1753,9 @@ int lib_game_running(void) {
     return found;
 }
 
+
+/* tack + clothes load live only if the loader in the game has the in game part */
+int lib_live(Lib *L, int kind) { return (kind == MK_TACK || kind == MK_CLOTHES) && L->live; }
 
 /* puts the loader (hid.dll) in place or updates it. never touches other mods files like
    version.dll (StickHorse, MelonLoader) or winhttp.dll (BepInEx) */

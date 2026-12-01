@@ -1,10 +1,10 @@
 #pragma once
 /* fill these in b4 uploading */
 
-#define HM_VERSION_TEXT L"1.1.9" /* change FILEVERSION and "FileVersion" in app.rc too */
+#define HM_VERSION_TEXT L"1.2.0" /* change FILEVERSION and "FileVersion" in app.rc too */
 
 /* "Whats new" popup ppl see once after updating, one bullet per line */
-#define HM_WHATS_NEW L"\x2022 Bug fixes and small improvements"
+#define HM_WHATS_NEW L"\x2022 A whole new look, your mods are sorted into Horses, Rider, Farm and more\n\x2022 Search box to find your mods fast\n\x2022 BepInEx mods have their own colour and one switch at the top\n\x2022 Bug fixes and small improvements"
 
 /* where ppl get ReShade from. leave empty and theres no Get ReShade link */
 #define HM_RESHADE_URL L"https://reshade.me/#download"

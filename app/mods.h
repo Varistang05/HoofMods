@@ -16,6 +16,8 @@ typedef struct {
     int hidden;            /* shown thru its pack row instead */
     int count;             /* pack rows: how many items */
     int pic_state;         /* 0 = not checked yet, 1 = has a pic, 2 = no pic */
+    int cat;               /* CAT_x: which sidebar tab its in */
+    int cat_set;           /* 1 = the player moved it there themselves */
     wchar_t pic[MAX_PATH];
 } Mod;
 
@@ -43,6 +45,7 @@ typedef struct {
     wchar_t content[MAX_PATH];  /* ...\LocalLow\ThogliStudios\Horses of Hoofprint Bay\Saves~\Mods */
     wchar_t data[MAX_PATH];     /* %LOCALAPPDATA%\HoofMods */
     wchar_t appid[16];
+    int live;                   /* the loader in the game has the in game part (tack + clothes load w/o a restart) */
     int loader;                 /* 0 none, 1 ours, 2 someone elses hid.dll,
                                    3 an older version of ours (update ready) */
     int bepinex;
@@ -63,6 +66,14 @@ extern const wchar_t *PROXY_NAMES[];
 int hm_is_proxy_name(const wchar_t *file);
 
 extern const wchar_t *KIND_TITLE[MK_COUNT];
+
+/* sidebar tabs. code + BepInEx mods get sorted by what they do, packs by what they are */
+enum { CAT_ALL, CAT_HORSES, CAT_RIDER, CAT_WORLD, CAT_GAMEPLAY, CAT_GRAPHICS, CAT_TACK, CAT_CLOTHES, CAT_LANGUAGE, CAT_OTHER, CAT_COUNT };
+#define CAT_FIRST_PICK CAT_HORSES /* the ones a code mod can be moved to: Horses thru Graphics */
+#define CAT_LAST_PICK CAT_GRAPHICS
+extern const wchar_t *CAT_TITLE[CAT_COUNT];
+extern const wchar_t *CAT_HINT[CAT_COUNT];
+void lib_set_category(Lib *L, int i, int cat); /* minus 1 = let HoofMods pick again */
 extern const wchar_t *KIND_ITEM[MK_COUNT];
 
 void lib_init(Lib *L);
@@ -78,6 +89,8 @@ int lib_saves_using(Lib *L, int i, wchar_t *item, int itemn, wchar_t *save, int 
 /* copies the saves to %LOCALAPPDATA%\HoofMods\Save backups\<date time>, keeps the newest 10 */
 int lib_backup_saves(Lib *L, wchar_t *where, int wheren);
 int lib_install_loader(Lib *L, wchar_t *err, int errn);
+void hm_tidy_name(wchar_t *name); /* drops version + site number junk from download names */
+int lib_live(Lib *L, int kind); /* 1 = the game picks this kind up live (tack/clothes w/ our newest loader in) */
 int lib_game_running(void);
 void lib_open_folder(Lib *L, ModKind k);
 void lib_start_game(Lib *L);

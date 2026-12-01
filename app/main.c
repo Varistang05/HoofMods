@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <wctype.h>
 #include "mods.h"
 #include "preview.h"
 #include "cfg.h"
@@ -32,7 +33,7 @@ static const Theme THEMES[] = {
 static const float ZOOMS[] = {1.f, 1.15f, 1.3f};
 static const wchar_t *ZOOM_NAMES[] = {L"Normal", L"Large", L"Extra large"};
 
-static COLORREF C_PAPER, C_DESK, C_INK, C_FADED, C_RED;
+static COLORREF C_PAPER, C_DESK, C_INK, C_FADED, C_RED, C_BEP, C_BEPBG; /* BEP = BepInEx stuff, a teal blue mixed into the theme */
 static int g_theme, g_zoom, g_texture = 1;
 static COLORREF g_custom_ink = RGB(62, 40, 22), g_custom_paper = RGB(247, 238, 210), g_custom_red = RGB(156, 44, 30);
 
@@ -54,11 +55,13 @@ static void apply_theme(void) {
         C_FADED = mix(g_custom_ink, g_custom_paper, 0.42f);
     }
     C_FADED = mix(C_FADED, C_INK, 0.35f); /* a bit darker so the small text is easier to read on every theme */
+    C_BEP = mix(C_INK, RGB(40, 150, 170), 0.55f);
+    C_BEPBG = mix(C_PAPER, RGB(40, 150, 170), 0.12f);
 }
 
 enum { H_TOGGLE, H_ROW, H_REMOVE, H_FOLDER, H_INSTALL, H_FINDGAME, H_REFRESH, H_START, H_ADD,
        H_BACK, H_CFGLIST, H_CFGOPEN, H_CFG_TOGGLE, H_CFG_PREV, H_CFG_NEXT, H_CFG_EDIT,
-       H_LOOK, H_THEME, H_ZOOM, H_TEXTURE, H_PICK, H_POP, H_UPDATE, H_GETBEP, H_GETRS, H_NOMODS, H_BEPSW, H_PROBS, H_REPORT, H_FOLDERS,
+       H_LOOK, H_THEME, H_ZOOM, H_TEXTURE, H_PICK, H_POP, H_UPDATE, H_GETBEP, H_GETRS, H_NOMODS, H_BEPSW, H_PROBS, H_REPORT, H_FOLDERS, H_TAB, H_SEARCH, H_CLEARSEARCH, H_MOVE,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE };
 typedef struct { RECT r, full; int type, arg, in_list; } Hit; /* r = the part you can see, full = the whole thing (might be scrolled away) */
 
@@ -77,17 +80,25 @@ static void load_cfg_list(void);
 static int g_pop_active, g_pop_result, g_pop_nb, g_pop_danger;
 static int g_pop_start = 1; /* which button the controller starts on, set to 2 right b4 a careful question */
 static wchar_t g_pop_title[128], g_pop_body[800], g_pop_btn[3][48];
+static int g_pop_nlist, g_pop_cur; /* pick() popups: a list of choices above the buttons, they close w/ 100 + which one */
+static wchar_t g_pop_list[8][48];
 
 static Lib g_lib;
 static HWND g_wnd;
 static float s = 1, g_dpi_s = 1; /* s = monitor scale x text size */
-static HFONT fTitle, fSub, fHead, fBody, fSmall, fBtn;
+static HFONT fTitle, fSub, fHead, fBody, fSmall, fBtn, fPage;
 static Hit g_hits[512];
 static int g_nhits, g_sel = -1;
 static int g_scroll, g_content_h, g_list_h;
 static wchar_t g_msg[256];
 static int g_msg_bad;
 static int g_mx = -1, g_my = -1;
+
+/* sidebar tabs: which kind of mod the list shows, saved in app.ini [Look] Tab */
+static int g_tab = CAT_ALL;
+static wchar_t g_search[64];
+static int g_search_on;  /* typing goes into the search box */
+static int g_header_h = 90; /* how tall the drag area at the top is, set every paint */
 
 /* controller: a highlight jumps between stuff you can press */
 static RECT g_list_rect;
@@ -269,8 +280,8 @@ static void toggle(int x, int y, int on) {
 /* ==== layout ==== */
 
 static void make_fonts(void) {
-    HFONT *all[] = {&fTitle, &fSub, &fHead, &fBody, &fSmall, &fBtn};
-    for (int i = 0; i < 6; i++)
+    HFONT *all[] = {&fTitle, &fSub, &fHead, &fBody, &fSmall, &fBtn, &fPage};
+    for (int i = 0; i < 7; i++)
         if (*all[i]) DeleteObject(*all[i]);
 #define F(px, wt, face) CreateFontW(-(int)((px) * s), 0, 0, 0, wt, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face)
     fTitle = F(36, FW_HEAVY, L"Segoe UI Black");
@@ -279,6 +290,7 @@ static void make_fonts(void) {
     fBody = F(18, FW_SEMIBOLD, L"Segoe UI");
     fSmall = F(14, FW_NORMAL, L"Segoe UI");
     fBtn = F(16, FW_BOLD, L"Segoe UI");
+    fPage = F(28, FW_BOLD, L"Segoe UI");
 #undef F
 }
 
@@ -301,6 +313,8 @@ static void load_look(void) {
     g_custom_red = GetPrivateProfileIntW(L"Look", L"Highlight", g_custom_red, ini);
     if (g_zoom < 0 || g_zoom > 2) g_zoom = 0;
     if (g_theme < 0 || g_theme > THEME_CUSTOM) g_theme = 0;
+    g_tab = GetPrivateProfileIntW(L"Look", L"Category", CAT_ALL, ini);
+    if (g_tab < 0 || g_tab >= CAT_COUNT) g_tab = CAT_ALL;
     apply_theme();
 }
 
@@ -319,23 +333,49 @@ static void save_look(void) {
     WritePrivateProfileStringW(L"Look", L"Paper", v, ini);
     swprintf(v, 16, L"%lu", (unsigned long)g_custom_red);
     WritePrivateProfileStringW(L"Look", L"Highlight", v, ini);
+    swprintf(v, 16, L"%d", g_tab);
+    WritePrivateProfileStringW(L"Look", L"Category", v, ini);
 }
 
-static int kind_count(ModKind k) {
-    int c = 0;
-    for (int i = 0; i < g_lib.n; i++) c += g_lib.mods[i].kind == k && !g_lib.mods[i].hidden;
-    return c;
+static int cat_count(int c) {
+    int n = 0;
+    for (int i = 0; i < g_lib.n; i++) n += !g_lib.mods[i].hidden && (c == CAT_ALL || g_lib.mods[i].cat == c);
+    return n;
 }
 
-static int kind_shown(ModKind k) { return k != MK_BEPINEX || g_lib.bepinex || kind_count(k); }
+/* empty tabs stay out of the way, except Tack + Clothes (the games own mod folders) and the one ur on */
+static int cat_shown(int c) { return c == CAT_ALL || c == CAT_TACK || c == CAT_CLOTHES || c == g_tab || cat_count(c); }
 
-static const wchar_t *EMPTY_HINT[MK_COUNT] = {
-    L"No code mods yet. Drag a mod's .zip onto this window to install it.",
-    L"No BepInEx plugins installed.",
+static int bep_count(void) {
+    int n = 0;
+    for (int i = 0; i < g_lib.n; i++) n += g_lib.mods[i].kind == MK_BEPINEX && !g_lib.mods[i].hidden;
+    return n;
+}
+
+/* does the search box text show up in the name or the line under it (no matter the caps) */
+static int has_text(const wchar_t *hay, const wchar_t *needle) {
+    size_t n = wcslen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < n && hay[i] && towlower(hay[i]) == towlower(needle[i])) i++;
+        if (i == n) return 1;
+    }
+    return 0;
+}
+static void show_tab(int k);
+static int name_matches(const wchar_t *name, const wchar_t *info) { return !g_search[0] || has_text(name, g_search) || has_text(info, g_search); }
+
+static const wchar_t *EMPTY_HINT[CAT_COUNT] = {
+    L"No mods yet. Drag a mod's .zip onto this window to install it.",
+    L"No horse mods yet.",
+    L"No rider mods yet.",
+    L"No farm mods yet.",
+    L"No gameplay mods yet.",
+    L"No graphics mods yet.",
     L"No custom tack yet. Drag a tack download (.zip) onto this window to install it.",
     L"No custom clothes yet.",
     L"No custom language files yet.",
-    L"Nothing here yet. Drag anything HoofMods doesn't recognize (like a ReShade preset) and it lands here.",
+    L"Nothing here yet. Drag anything HoofMods doesn't recognize and it lands here.",
 };
 
 static void section_head(HDC dc, int px, int *y, int pw, const wchar_t *title) {
@@ -512,7 +552,6 @@ static int paint_settings(HDC dc, int y, int px, int pw) {
 
 /* ==== our own title bar ==== */
 
-#define HEADER_H ((int)(90 * s)) /* the header is the title bar too */
 static int hit_at(int x, int y);
 
 static int frame_px(void) {
@@ -580,8 +619,8 @@ static LRESULT title_hit_test(HWND w, LPARAM lp) {
         if (top) return HTTOP;
         if (bottom) return HTBOTTOM;
     }
-    if (pt.y < HEADER_H && !g_pop_active && hit_at(pt.x, pt.y) < 0) return HTCAPTION;
-    if (pt.y < HEADER_H && g_pop_active) { /* a popup is open, only the window buttons work up here */
+    if (pt.y < g_header_h && !g_pop_active && hit_at(pt.x, pt.y) < 0) return HTCAPTION;
+    if (pt.y < g_header_h && g_pop_active) { /* a popup is open, only the window buttons work up here */
         int h = hit_at(pt.x, pt.y);
         if (h < 0 || g_hits[h].type < H_WIN_MIN) return HTCAPTION;
     }
@@ -605,6 +644,7 @@ static void paint_popup(HDC dc) {
         if (th < (int)(34 * s)) th = (int)(34 * s);
         bodyh = text_h(dc, bf, cw - 2 * pad, g_pop_body);
         ch = pad + th + (int)(10 * s) + bodyh + (int)(24 * s) + bh + pad;
+        if (g_pop_nlist) ch += g_pop_nlist * (bh + (int)(8 * s)) + (int)(8 * s);
         if (ch <= g_h - (int)(20 * s)) break;
     }
     int cx = (g_w - cw) / 2, cy = (g_h - ch) / 2;
@@ -612,6 +652,10 @@ static void paint_popup(HDC dc) {
     shape(cx, cy, cw, ch, 14 * s, C_PAPER, 1, C_INK, 2.6f * s, 5 * s);
     text_wrap(dc, fHead, g_pop_danger ? C_RED : C_INK, cx + pad, cy + pad, cw - 2 * pad, g_pop_title, DT_LEFT);
     text_wrap(dc, bf, C_INK, cx + pad, cy + pad + th + (int)(10 * s), cw - 2 * pad, g_pop_body, DT_LEFT);
+    for (int j = 0; j < g_pop_nlist; j++) { /* the choices, the current one filled in */
+        int ly0 = cy + pad + th + (int)(10 * s) + bodyh + (int)(16 * s) + j * (bh + (int)(8 * s));
+        button(dc, cx + pad, ly0, cw - 2 * pad, bh, g_pop_list[j], H_POP, 100 + j, j == g_pop_cur);
+    }
     /* buttons go right to left, the first one is the main one */
     int bx = cx + cw - pad, by = cy + ch - pad - bh;
     for (int b = 0; b < g_pop_nb; b++) {
@@ -621,9 +665,77 @@ static void paint_popup(HDC dc) {
         int bw = sz.cx + (int)(40 * s);
         if (bw < (int)(110 * s)) bw = (int)(110 * s);
         bx -= bw;
-        button(dc, bx, by, bw, bh, g_pop_btn[b], H_POP, b + 1, b == 0);
+        button(dc, bx, by, bw, bh, g_pop_btn[b], H_POP, b + 1, b == 0 && !g_pop_nlist); /* in a pick list the filled one is the current choice */
         bx -= (int)(12 * s);
     }
+}
+
+/* one mod in the list, gives back the y under it. BepInEx ones get a soft tint, a stripe + a little BepInEx tag */
+static int paint_row(HDC dc, int i, int px, int pw, int y) {
+    Mod *md = &g_lib.mods[i];
+    int k = md->kind, bep = k == MK_BEPINEX;
+    int rowh = (int)(58 * s);
+    COLORREF nc = md->enabled ? C_INK : C_FADED;
+    int tx0 = px + (int)(10 * s), box = (int)(42 * s);
+    int thumbs = k == MK_TACK || k == MK_CLOTHES;
+    if (thumbs) tx0 += box + (int)(12 * s);
+    int movable = k == MK_DLL || k == MK_BEPINEX || k == MK_OTHER;
+    int tx = px + pw - (int)(60 * s);                 /* the switch */
+    int rw = (int)(76 * s), rx = tx - (int)(156 * s); /* Remove, left of the On/Off label */
+    int mvw = (int)(64 * s), mvx = rx - mvw - (int)(4 * s); /* Move, left of Remove */
+    int tw = (movable ? mvx : rx) - (int)(10 * s) - tx0; /* text never goes under the buttons */
+    const wchar_t *info = md->info;
+    if (bep) { /* the folder note isnt needed, the tag says it already */
+        if (!g_lib.bepinex) info = L"Needs BepInEx to run";
+        else if (!g_lib.bep_on) info = L"BepInEx is turned off, so this won't run";
+        else if (!wcsncmp(info, L"Folder in", 9) || !wcsncmp(info, L"File in", 7)) info = L"";
+    }
+    if (!info[0] && !md->enabled) info = k == MK_DLL || bep ? L"Turned off, won't start with the game" : L"Turned off, stored safely by HoofMods";
+    int tagw = bep ? text_w(dc, fSmall, L"BepInEx") + (int)(16 * s) : 0, tagh = (int)(20 * s);
+    int infow = tw - (tagw ? tagw + (int)(8 * s) : 0);
+    int hn = text_h(dc, fBody, tw, md->name), hi = info[0] ? text_h(dc, fSmall, infow, info) : 0;
+    int line2 = hi > tagh || !bep ? hi : tagh;
+    int rh = hn + (line2 ? line2 + (int)(3 * s) : 0) + (int)(20 * s);
+    if (rh < rowh) rh = rowh;
+    int inlist = g_my >= g_clip.top && g_my < g_clip.bottom;
+    if (bep) {
+        shape(px - 6 * s, y + 3 * s, pw + 12 * s, rh - 6 * s, 8 * s, C_BEPBG, 1, 0, 0, 0);
+        shape(px - 6 * s, y + 9 * s, 3.5f * s, rh - 18 * s, 1.75f * s, C_BEP, md->enabled ? 1 : 0.5f, 0, 0, 0);
+    }
+    if (i == g_sel) shape(px - 6 * s, y + 3 * s, pw + 12 * s, rh - 6 * s, 8 * s, C_INK, 0.07f, C_INK, 1.6f * s, 0);
+    else if (hovered(px, y, pw, rh) && inlist) shape(px - 6 * s, y + 3 * s, pw + 12 * s, rh - 6 * s, 8 * s, C_INK, 0.04f, 0, 0, 0);
+    if (thumbs) {
+        wchar_t pic[MAX_PATH];
+        int bx0 = px + (int)(6 * s), by0 = y + (rh - box) / 2;
+        if (lib_preview_path(&g_lib, i, pic)) draw_thumb(bx0, by0, box, pic, md->enabled);
+        else shape(bx0, by0, box, box, 7 * s, C_PAPER, 1, C_FADED, 1.2f * s, 0);
+    }
+    int ty0 = y + (rh - hn - (line2 ? line2 + (int)(3 * s) : 0)) / 2;
+    text_wrap(dc, fBody, nc, tx0, ty0, tw, md->name, DT_LEFT);
+    int ly2 = ty0 + hn + (int)(3 * s);
+    if (bep) {
+        shape(tx0, ly2, tagw, tagh, tagh / 2.f, C_BEPBG, 1, C_BEP, 1.3f * s, 0);
+        text(dc, fSmall, C_BEP, tx0, ly2, tagw, tagh, L"BepInEx", DT_CENTER | DT_VCENTER);
+    }
+    COLORREF ic = wcsstr(info, L"Failed") || wcsstr(info, L"twice") || (bep && (!g_lib.bepinex || !g_lib.bep_on)) ? C_RED : C_FADED;
+    if (hi) text_wrap(dc, fSmall, ic, tx0 + (tagw ? tagw + (int)(8 * s) : 0), ly2 + (bep && hi < tagh ? (tagh - hi) / 2 : 0), infow, info, DT_LEFT);
+    int ty = y + (rh - (int)(28 * s)) / 2;
+    text(dc, fSmall, nc, tx - (int)(60 * s), ty, (int)(52 * s), (int)(28 * s), md->enabled ? L"On" : L"Off", DT_RIGHT | DT_VCENTER);
+    toggle(tx, ty, md->enabled);
+    /* Remove + Move are always there so ppl can find them, just quieter until you point at them */
+    int rhov = hovered(rx, ty, rw, (int)(28 * s)) && inlist;
+    if (rhov || i == g_sel) shape(rx, ty, rw, (int)(28 * s), 8 * s, C_PAPER, 1, rhov ? C_RED : C_FADED, 1.4f * s, 0);
+    text(dc, fSmall, rhov ? C_RED : C_FADED, rx, ty, rw, (int)(28 * s), L"Remove", DT_CENTER | DT_VCENTER);
+    hit_add(px, y, (movable ? mvx : rx) - px, rh, H_ROW, i);
+    if (movable) {
+        int mhov = hovered(mvx, ty, mvw, (int)(28 * s)) && inlist;
+        if (mhov) shape(mvx, ty, mvw, (int)(28 * s), 8 * s, C_PAPER, 1, C_INK, 1.4f * s, 0);
+        text(dc, fSmall, mhov ? C_INK : C_FADED, mvx, ty, mvw, (int)(28 * s), L"Move", DT_CENTER | DT_VCENTER);
+        hit_add(mvx, ty, mvw, (int)(28 * s), H_MOVE, i);
+    }
+    hit_add(rx, ty, rw, (int)(28 * s), H_REMOVE, i);
+    hit_add(tx - (int)(70 * s), y, (int)(130 * s), rh, H_TOGGLE, i);
+    return y + rh;
 }
 
 static void paint(HDC wdc) {
@@ -643,77 +755,199 @@ static void paint(HDC wdc) {
     paint_desk();
     int m = (int)(22 * s);
 
-    /* header: title on the left, links on the right, each one gets its own room so nothing overlaps */
-    int title_w = text_w(dc, fTitle, L"HoofMods") + (int)(8 * s);
-    text(dc, fTitle, C_INK, m, (int)(12 * s), title_w, (int)(50 * s), L"HoofMods", DT_LEFT | DT_VCENTER);
-    int look_w = g_page != 3 ? text_w(dc, fSmall, L"\x270E Appearance") + (int)(12 * s) : 0;
-    int bug_w = text_w(dc, fSmall, L"Bug report") + (int)(12 * s);
-    int lh = (int)(26 * s), lx = g_w - m - look_w, ly2 = (int)(60 * s);
-    if (g_page != 3) {
-        int hov = hovered(lx, ly2, look_w, lh);
-        text(dc, fSmall, hov ? C_INK : C_FADED, lx, ly2, look_w, lh, L"\x270E Appearance", DT_RIGHT | DT_VCENTER);
-        hit_add(lx, ly2, look_w, lh, H_LOOK, 0);
-    }
-    int fold_w = text_w(dc, fSmall, L"Folders") + (int)(12 * s);
-    { /* bug report link sits left of Appearance */
-        int bx2 = lx - bug_w - (look_w ? (int)(8 * s) : 0);
-        int hov = hovered(bx2, ly2, bug_w, lh);
-        text(dc, fSmall, hov ? C_INK : C_FADED, bx2, ly2, bug_w, lh, L"Bug report", DT_RIGHT | DT_VCENTER);
-        hit_add(bx2, ly2, bug_w, lh, H_REPORT, 0);
-        /* Folders link left of that: opens the games Saves~ folder (saves, horse files + the games Mods folder) */
-        int fx2 = bx2 - fold_w - (int)(8 * s);
-        hov = hovered(fx2, ly2, fold_w, lh);
-        text(dc, fSmall, hov ? C_INK : C_FADED, fx2, ly2, fold_w, lh, L"Folders", DT_RIGHT | DT_VCENTER);
-        hit_add(fx2, ly2, fold_w, lh, H_FOLDERS, 0);
-    }
-    text(dc, fSub, C_FADED, m + (int)(2 * s), (int)(58 * s), g_w - 2 * m - look_w - bug_w - fold_w - (int)(32 * s), (int)(24 * s),
-         L"Mod Manager for Horses of Hoofprint Bay", DT_LEFT | DT_VCENTER);
+    /* ==== sidebar: logo, the tabs, the extra pages + the loader status at the bottom ==== */
+    int sbw = (int)(g_w * 0.25f);
+    if (sbw < (int)(200 * s)) sbw = (int)(200 * s);
+    if (sbw > (int)(250 * s)) sbw = (int)(250 * s);
+    shape(0, 0, sbw, g_h, 0, C_INK, 0.05f, 0, 0, 0);
+    shape(sbw - 1.5f * s, 0, 1.5f * s, g_h, 0, C_INK, 0.3f, 0, 0, 0);
+    int sx = (int)(18 * s), sw = sbw - 2 * sx;
+    wchar_t buf[300];
+    /* big title, a size smaller when the sidebar is narrow so it never gets cut off */
+    text(dc, text_w(dc, fTitle, L"HoofMods") <= sw ? fTitle : fPage, C_INK, sx, (int)(12 * s), sw, (int)(50 * s), L"HoofMods", DT_LEFT | DT_VCENTER);
+    int yy = (int)(60 * s);
+    yy += text_wrap(dc, fSmall, C_FADED, sx + (int)(2 * s), yy, sw, L"Mod Manager for Horses of Hoofprint Bay", DT_LEFT);
     if (update_latest()) { /* theres a newer HoofMods */
         wchar_t up[96];
         swprintf(up, 96, L"HoofMods %ls is out, click to update \x2192", update_latest());
-        int uh = (int)(24 * s), uy = (int)(34 * s);
-        int ux = m + title_w + (int)(16 * s), uw = g_w - m - ux; /* right of the title, under the window buttons */
-        int need = text_w(dc, fBtn, up) + (int)(4 * s);
-        if (need < uw) ux += uw - need, uw = need;
-        int hov = hovered(ux, uy, uw, uh);
-        text(dc, fBtn, hov ? C_INK : C_RED, ux, uy, uw, uh, up, DT_RIGHT | DT_VCENTER);
-        hit_add(ux, uy, uw, uh, H_UPDATE, 0);
+        yy += (int)(8 * s);
+        int uh = text_h(dc, fBtn, sw, up);
+        int hov = hovered(sx, yy, sw, uh);
+        text_wrap(dc, fBtn, hov ? C_INK : C_RED, sx + (int)(2 * s), yy, sw, up, DT_LEFT);
+        hit_add(sx, yy, sw, uh, H_UPDATE, 0);
+        yy += uh;
+    }
+    yy += (int)(16 * s);
+    int sel_tab = g_page ? -1 : g_tab;
+    int ix = sx - (int)(8 * s), iw = sw + (int)(16 * s), th = (int)(36 * s);
+    for (int c = 0; c < CAT_COUNT; c++) {
+        if (!cat_shown(c)) continue;
+        if (c == CAT_TACK) { /* packs get their own little group under the mods */
+            yy += (int)(6 * s);
+            text(dc, fSmall, C_FADED, ix + (int)(12 * s), yy, iw, (int)(20 * s), L"PACKS", DT_LEFT | DT_VCENTER);
+            yy += (int)(22 * s);
+        }
+        int sel = c == sel_tab, hov = hovered(ix, yy, iw, th);
+        if (sel) shape(ix, yy, iw, th, 9 * s, C_PAPER, 1, C_INK, 2 * s, 3 * s);
+        else if (hov) shape(ix, yy, iw, th, 9 * s, C_INK, 0.07f, 0, 0, 0);
+        int cnt = cat_count(c);
+        swprintf(buf, 300, L"%d", cnt);
+        int cw = text_w(dc, fSmall, buf) + (int)(4 * s);
+        int avail = iw - cw - (int)(30 * s);
+        text(dc, text_w(dc, fBody, CAT_TITLE[c]) <= avail ? fBody : fSmall, sel || hov ? C_INK : mix(C_INK, C_FADED, 0.35f), ix + (int)(12 * s), yy, avail, th, CAT_TITLE[c], DT_LEFT | DT_VCENTER);
+        if (cnt) text(dc, fSmall, C_FADED, ix + iw - cw - (int)(12 * s), yy, cw, th, buf, DT_RIGHT | DT_VCENTER);
+        hit_add(ix, yy, iw, th, H_TAB, c);
+        yy += th + (int)(3 * s);
+    }
+    yy += (int)(8 * s);
+    shape(sx, yy, sw, 1.5f * s, 0, C_INK, 0.25f, 0, 0, 0);
+    yy += (int)(10 * s);
+    {
+        static const wchar_t *extra[3] = {L"\x270E  Appearance", L"Folders", L"Bug report"};
+        static const int extra_type[3] = {H_LOOK, H_FOLDERS, H_REPORT};
+        int eh = (int)(32 * s);
+        for (int e = 0; e < 3; e++) {
+            int sel = e == 0 && g_page == 3, hov = hovered(ix, yy, iw, eh);
+            if (sel) shape(ix, yy, iw, eh, 9 * s, C_PAPER, 1, C_INK, 2 * s, 3 * s);
+            else if (hov) shape(ix, yy, iw, eh, 9 * s, C_INK, 0.07f, 0, 0, 0);
+            text(dc, fSmall, sel || hov ? C_INK : C_FADED, ix + (int)(12 * s), yy, iw - (int)(24 * s), eh, extra[e], DT_LEFT | DT_VCENTER);
+            hit_add(ix, yy, iw, eh, extra_type[e], 0);
+            yy += eh + (int)(2 * s);
+        }
     }
 
-    /* status card (on settings pages its the back button and page title). it gets taller when the text wraps */
-    int sy = (int)(94 * s);
-    const wchar_t *l1 = L"", *l2 = L"";
-    wchar_t buf[300];
-    int bw = (int)(170 * s), bh = (int)(36 * s);
-    COLORREF c1 = C_INK;
-    const wchar_t *btn = NULL;
-    int btn_type = 0, nomods = 0, back = 0;
-    if (g_page) {
-        back = 1;
-        l1 = g_page == 1 ? L"BepInEx mod settings" : g_page == 2 ? g_cfg.title : L"Appearance";
-        l2 = g_page == 1   ? L"Pick a mod to change its settings."
-             : g_page == 2 ? L"Changes are saved straight away. Restart the game to use them."
-                           : L"Make HoofMods look the way you like. Changes are saved straight away.";
-    } else if (!g_lib.game[0]) {
-        l1 = L"Horses of Hoofprint Bay was not found";
-        l2 = L"Point HoofMods to the game folder to manage code mods.";
-        c1 = C_RED;
-        btn = L"Find game folder", btn_type = H_FINDGAME;
-    } else if (g_lib.loader == 1 && g_lib.nprobs) {
-        swprintf(buf, 300, g_lib.nprobs == 1 ? L"HoofMods found 1 problem" : L"HoofMods found %d problems", g_lib.nprobs);
-        l1 = buf;
-        l2 = L"Press Show problems to see what went wrong and how to fix it.";
-        c1 = C_RED;
-        btn = L"Show problems", btn_type = H_PROBS;
-        nomods = 1;
-    } else if (g_lib.loader == 1) {
-        l1 = L"Ready, the HoofMods loader is installed";
-        swprintf(buf, 300, L"%ls", g_lib.game);
-        l2 = buf;
-        nomods = 1; /* one start w/ no code mods, like to check if a mod is causing problems */
+    /* what the loader is up to. all good = just a small line down here, anything wrong = the big card on the right */
+    int attention = !g_lib.game[0] || g_lib.loader != 1 || g_lib.nprobs;
+    {
+        const wchar_t *st = !g_lib.game[0] ? L"Game not found"
+                            : g_lib.loader == 1 && g_lib.nprobs ? L"Something went wrong"
+                            : g_lib.loader == 1 ? L"Ready to play"
+                            : g_lib.loader == 3 ? L"Loader update ready"
+                                                : L"Loader not installed";
+        int lh1 = (int)(24 * s), lh2 = g_lib.loader == 1 ? (int)(24 * s) : 0;
+        int by = g_h - (int)(18 * s) - lh1 - lh2;
+        if (by > yy + (int)(10 * s)) {
+            float dot = 9 * s;
+            shape(sx + (int)(2 * s), by + (lh1 - dot) / 2, dot, dot, dot / 2, attention ? C_RED : C_INK, 1, 0, 0, 0);
+            text(dc, fSmall, attention ? C_RED : C_INK, sx + (int)(18 * s), by, sw - (int)(18 * s), lh1, st, DT_LEFT | DT_VCENTER);
+            if (lh2) {
+                const wchar_t *nm = L"Start without mods \x2192";
+                int nw = text_w(dc, fSmall, nm) + (int)(6 * s), ny = by + lh1;
+                int hov = hovered(sx + (int)(18 * s), ny, nw, lh2);
+                text(dc, fSmall, hov ? C_INK : C_FADED, sx + (int)(18 * s), ny, nw, lh2, nm, DT_LEFT | DT_VCENTER);
+                hit_add(sx + (int)(18 * s), ny, nw, lh2, H_NOMODS, 0);
+            }
+        }
+    }
+
+    /* ==== right side: header (page title, BepInEx switch, search, links) ==== */
+    int mx0 = sbw + m, mw = g_w - mx0 - m;
+    int hy = (int)(38 * s), hh = (int)(40 * s);
+    const wchar_t *ptitle = g_page == 1 ? L"BepInEx mod settings" : g_page == 2 ? g_cfg.title : g_page == 3 ? L"Appearance" : CAT_TITLE[g_tab];
+    int right_x = mx0 + mw;
+    if (g_page) { /* settings pages get a Back button where the search box would be */
+        int bbw = (int)(96 * s), bh = (int)(36 * s);
+        right_x -= bbw;
+        button(dc, right_x, hy + (hh - bh) / 2, bbw, bh, L"\x2039 Back", H_BACK, 0, 0);
     } else {
-        c1 = C_RED;
-        if (g_lib.loader == 2) {
+        int bw2 = (int)(220 * s), bh2 = (int)(34 * s);
+        if (bw2 > mw * 32 / 100) bw2 = mw * 32 / 100;
+        right_x -= bw2;
+        int by2 = hy + (hh - bh2) / 2;
+        int hov = hovered(right_x, by2, bw2, bh2);
+        shape(right_x, by2, bw2, bh2, bh2 / 2.f, C_PAPER, 1, g_search_on ? C_INK : hov ? mix(C_INK, C_FADED, 0.5f) : C_FADED, (g_search_on ? 2.2f : 1.6f) * s, 0);
+        hit_add(right_x, by2, bw2, bh2, H_SEARCH, 0);
+        int tx = right_x + (int)(16 * s), tw2 = bw2 - (int)(16 * s) - (g_search[0] ? (int)(34 * s) : (int)(14 * s));
+        if (g_search[0] || g_search_on) {
+            swprintf(buf, 300, L"%ls%ls", g_search, g_search_on ? L"|" : L"");
+            text(dc, fBody, C_INK, tx, by2, tw2, bh2, buf, DT_LEFT | DT_VCENTER);
+        } else
+            text(dc, fSmall, C_FADED, tx, by2, tw2, bh2, L"Search\x2026", DT_LEFT | DT_VCENTER);
+        if (g_search[0]) { /* little x to clear it */
+            int cx2 = right_x + bw2 - (int)(32 * s), chov = hovered(cx2, by2, (int)(28 * s), bh2);
+            text(dc, fBtn, chov ? C_RED : C_FADED, cx2, by2, (int)(28 * s), bh2, L"\x00D7", DT_CENTER | DT_VCENTER);
+            hit_add(cx2, by2, (int)(28 * s), bh2, H_CLEARSEARCH, 0);
+        }
+    }
+    /* BepInEx on/off up top, in the BepInEx colour, so its one switch for all of them */
+    if (g_lib.game[0] && (g_lib.bepinex || bep_count())) {
+        int pw2, ph = (int)(34 * s), py2 = hy + (hh - ph) / 2;
+        if (g_lib.bepinex) {
+            int lw = text_w(dc, fBtn, L"BepInEx");
+            pw2 = lw + (int)(100 * s);
+            right_x -= pw2 + (int)(12 * s);
+            int hov = hovered(right_x, py2, pw2, ph);
+            shape(right_x, py2, pw2, ph, ph / 2.f, C_BEPBG, 1, C_BEP, (hov ? 2.2f : 1.6f) * s, 0);
+            text(dc, fBtn, C_BEP, right_x + (int)(14 * s), py2, lw + (int)(4 * s), ph, L"BepInEx", DT_LEFT | DT_VCENTER);
+            /* the switch, in BepInEx colours */
+            float tw0 = 46 * s, th0 = 24 * s, tx0 = right_x + pw2 - tw0 - (int)(10 * s), ty0 = py2 + (ph - th0) / 2;
+            int on = g_lib.bep_on;
+            shape(tx0, ty0, tw0, th0, th0 / 2, on ? C_BEP : C_BEPBG, 1, C_BEP, 2 * s, 0);
+            float kk = th0 - 7 * s, kx = on ? tx0 + tw0 - kk - 3.5f * s : tx0 + 3.5f * s;
+            shape(kx, ty0 + 3.5f * s, kk, kk, kk / 2, on ? C_BEPBG : C_BEP, 1, 0, 0, 0);
+            hit_add(right_x, py2, pw2, ph, H_BEPSW, 0);
+        } else { /* BepInEx mods but no BepInEx */
+            const wchar_t *gl = L"Get BepInEx \x2192";
+            pw2 = text_w(dc, fBtn, gl) + (int)(28 * s);
+            right_x -= pw2 + (int)(12 * s);
+            int hov = hovered(right_x, py2, pw2, ph);
+            shape(right_x, py2, pw2, ph, ph / 2.f, C_BEPBG, 1, hov ? C_RED : C_BEP, 1.6f * s, 0);
+            text(dc, fBtn, hov ? C_RED : C_BEP, right_x, py2, pw2, ph, gl, DT_CENTER | DT_VCENTER);
+            hit_add(right_x, py2, pw2, ph, H_GETBEP, 0);
+        }
+    }
+    text(dc, fPage, C_INK, mx0, hy, right_x - mx0 - (int)(12 * s), hh, ptitle, DT_LEFT | DT_VCENTER);
+
+    /* second line: what this tab is + its links on the right */
+    int hy2 = hy + hh + (int)(4 * s), lh = (int)(24 * s);
+    int links_x = mx0 + mw;
+    if (!g_page) {
+        int content = g_tab >= CAT_TACK;
+        int content_kind = g_tab == CAT_TACK ? MK_TACK : g_tab == CAT_CLOTHES ? MK_CLOTHES : g_tab == CAT_LANGUAGE ? MK_LANGUAGE : MK_OTHER;
+        struct { const wchar_t *t; int type, arg, show; } lk[6] = {
+            {L"Refresh", H_REFRESH, 0, 1},
+            {L"Open folder \x2192", H_FOLDER, content_kind, content},
+            {L"BepInEx folder \x2192", H_FOLDER, MK_BEPINEX, !content && g_lib.bepinex},
+            {L"Mods folder \x2192", H_FOLDER, MK_DLL, !content && g_lib.game[0]},
+            {L"Settings \x2192", H_CFGLIST, 0, !content && g_ncfg},
+            {L"Get ReShade \x2192", H_GETRS, 0, g_tab == CAT_GRAPHICS && HM_RESHADE_URL[0] != 0},
+        };
+        for (int i = 0; i < 6; i++) {
+            if (!lk[i].show) continue;
+            int lw = text_w(dc, fSmall, lk[i].t) + (int)(8 * s);
+            if (links_x - lw < mx0 + mw / 3) break; /* no room left, the hint needs some too */
+            links_x -= lw;
+            int hov = hovered(links_x, hy2, lw, lh);
+            text(dc, fSmall, hov ? C_INK : C_FADED, links_x, hy2, lw, lh, lk[i].t, DT_RIGHT | DT_VCENTER);
+            hit_add(links_x, hy2, lw, lh, lk[i].type, lk[i].arg);
+            links_x -= (int)(14 * s);
+        }
+    }
+    const wchar_t *hint = g_page == 1   ? L"Pick a mod to change its settings."
+                          : g_page == 2 ? L"Changes are saved straight away. Restart the game to use them."
+                          : g_page == 3 ? L"Make HoofMods look the way you like. Changes are saved straight away."
+                                        : CAT_HINT[g_tab];
+    int hint_h = text_wrap(dc, fSmall, C_FADED, mx0 + (int)(2 * s), hy2 + (int)(3 * s), links_x - mx0 - (int)(8 * s), hint, DT_LEFT);
+    int hdr_bottom = hy2 + (hint_h + (int)(3 * s) > lh ? hint_h + (int)(3 * s) : lh) + (int)(10 * s);
+    g_header_h = hy + hh;
+
+    /* ==== status card, only when smth needs fixing ==== */
+    int sy = hdr_bottom, sh = 0;
+    if (!g_page && attention) {
+        const wchar_t *l1 = L"", *l2 = L"";
+        int bw = (int)(170 * s), bh = (int)(36 * s);
+        const wchar_t *btn = NULL;
+        int btn_type = 0;
+        if (!g_lib.game[0]) {
+            l1 = L"Horses of Hoofprint Bay was not found";
+            l2 = L"Point HoofMods to the game folder to manage code mods.";
+            btn = L"Find game folder", btn_type = H_FINDGAME;
+        } else if (g_lib.loader == 1 && g_lib.nprobs) {
+            swprintf(buf, 300, g_lib.nprobs == 1 ? L"HoofMods found 1 problem" : L"HoofMods found %d problems", g_lib.nprobs);
+            l1 = buf;
+            l2 = L"Press Show problems to see what went wrong and how to fix it.";
+            btn = L"Show problems", btn_type = H_PROBS;
+        } else if (g_lib.loader == 2) {
             l1 = L"Another mod is using hid.dll in the game folder";
             l2 = L"HoofMods won't replace it. Remove that mod to install the HoofMods loader.";
         } else if (g_lib.loader == 3) {
@@ -729,46 +963,26 @@ static void paint(HDC wdc) {
             l2 = L"Code mods need it. Tack, clothes and language mods work without it.";
             btn = L"Install loader", btn_type = H_INSTALL;
         }
-    }
-    if (btn) {
-        int need = text_w(dc, fBtn, btn) + (int)(36 * s);
-        if (need > bw) bw = need;
-    }
-    const wchar_t *nm_label = L"Start without mods \x2192";
-    int nmw = text_w(dc, fSmall, nm_label) + (int)(8 * s), nmh = (int)(24 * s);
-    int bbw = (int)(96 * s);
-    int tl = back ? m + (int)(14 * s) + bbw + (int)(16 * s) : m + (int)(18 * s);
-    int right_w = btn ? bw : nomods ? nmw : 0;
-    if (btn && nomods && nmw > right_w) right_w = nmw;
-    int tr = g_w - m - (int)(16 * s) - (right_w ? right_w + (int)(16 * s) : 0);
-    int h1 = text_h(dc, fHead, tr - tl, l1), h2 = text_h(dc, fSmall, tr - tl, l2);
-    int texth = h1 + (int)(4 * s) + h2;
-    int righth = btn ? bh + (nomods ? (int)(6 * s) + nmh : 0) : nomods ? nmh : back ? bh : 0;
-    int sh = (texth > righth ? texth : righth) + (int)(20 * s);
-    if (sh < (int)(62 * s)) sh = (int)(62 * s);
-    shape(m, sy, g_w - 2 * m, sh, 12 * s, C_PAPER, 1, C_INK, 2.4f * s, 3 * s);
-    {
-        int ty = sy + (sh - texth) / 2;
-        text_wrap(dc, fHead, c1, tl, ty, tr - tl, l1, DT_LEFT);
-        text_wrap(dc, fSmall, C_FADED, tl, ty + h1 + (int)(4 * s), tr - tl, l2, DT_LEFT);
-        int rx = g_w - m - (int)(16 * s) - right_w, ry = sy + (sh - righth) / 2;
-        if (back) button(dc, m + (int)(14 * s), sy + (sh - bh) / 2, bbw, bh, L"\x2039 Back", H_BACK, 0, 0);
         if (btn) {
-            button(dc, rx + right_w - bw, ry, bw, bh, btn, btn_type, 0, 1);
-            ry += bh + (int)(6 * s);
+            int need = text_w(dc, fBtn, btn) + (int)(36 * s);
+            if (need > bw) bw = need;
         }
-        if (nomods) {
-            int nx = rx + right_w - nmw;
-            int hov = hovered(nx, ry, nmw, nmh);
-            text(dc, fSmall, hov ? C_INK : C_FADED, nx, ry, nmw, nmh, nm_label, DT_RIGHT | DT_VCENTER);
-            hit_add(nx, ry, nmw, nmh, H_NOMODS, 0);
-        }
+        int tl = mx0 + (int)(18 * s), tr = mx0 + mw - (int)(16 * s) - (btn ? bw + (int)(16 * s) : 0);
+        int h1 = text_h(dc, fHead, tr - tl, l1), h2 = text_h(dc, fSmall, tr - tl, l2);
+        int texth = h1 + (int)(4 * s) + h2;
+        sh = (texth > (btn ? bh : 0) ? texth : bh) + (int)(22 * s);
+        shape(mx0, sy, mw, sh, 12 * s, C_PAPER, 1, C_RED, 2.4f * s, 3 * s);
+        int ty = sy + (sh - texth) / 2;
+        text_wrap(dc, fHead, C_RED, tl, ty, tr - tl, l1, DT_LEFT);
+        text_wrap(dc, fSmall, C_FADED, tl, ty + h1 + (int)(4 * s), tr - tl, l2, DT_LEFT);
+        if (btn) button(dc, mx0 + mw - (int)(16 * s) - bw, sy + (sh - bh) / 2, bw, bh, btn, btn_type, 0, 1);
+        sh += (int)(14 * s);
     }
 
     /* footer layout first, the list fills whatever is left in between */
-    const wchar_t *flabels[3] = {L"Start game", L"Install mod\x2026", L"Refresh"};
+    const wchar_t *flabels[2] = {L"Start game", L"Install mod\x2026"};
     int fbw = (int)(130 * s), fbh = (int)(38 * s), fgap = (int)(12 * s);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         int need = text_w(dc, fBtn, flabels[i]) + (int)(36 * s);
         if (need > fbw) fbw = need;
     }
@@ -776,141 +990,56 @@ static void paint(HDC wdc) {
                           : g_pad_mode ? L"A choose \x00B7 B back \x00B7 X remove \x00B7 LT/RT scroll"
                                        : L"Drag a mod's .zip here to install it.";
     COLORREF fcol = g_msg[0] ? (g_msg_bad ? C_RED : C_INK) : C_FADED;
-    int btns_w = 3 * fbw + 2 * fgap;
-    int mw = g_w - 2 * m - btns_w - (int)(18 * s);
-    int mh = text_h(dc, fSmall, mw, fmsg);
-    int msg_above = mw < (int)(170 * s) || mh > fbh + (int)(8 * s); /* no room next to the buttons, so it goes on its own line */
+    int btns_w = 2 * fbw + fgap;
+    int fmw = mw - btns_w - (int)(18 * s);
+    int fmh = text_h(dc, fSmall, fmw, fmsg);
+    int msg_above = fmw < (int)(170 * s) || fmh > fbh + (int)(8 * s); /* no room next to the buttons, so it goes on its own line */
     if (msg_above) {
-        mw = g_w - 2 * m - (int)(8 * s);
-        mh = text_h(dc, fSmall, mw, fmsg);
+        fmw = mw - (int)(8 * s);
+        fmh = text_h(dc, fSmall, fmw, fmsg);
     }
-    int foot_h = fbh + (int)(36 * s) + (msg_above ? mh + (int)(8 * s) : 0);
+    int foot_h = fbh + (int)(36 * s) + (msg_above ? fmh + (int)(8 * s) : 0);
 
-    /* mod list */
-    int ly = sy + sh + (int)(16 * s), lb = g_h - foot_h;
+    /* ==== the list ==== */
+    int ly = sy + sh, lb = g_h - foot_h;
     if (lb < ly + (int)(60 * s)) lb = ly + (int)(60 * s);
-    shape(m, ly, g_w - 2 * m, lb - ly, 12 * s, C_PAPER, 1, C_INK, 2.4f * s, 3 * s);
-    RECT inner = {m + (int)(4 * s), ly + (int)(5 * s), g_w - m - (int)(4 * s), lb - (int)(5 * s)};
+    shape(mx0, ly, mw, lb - ly, 12 * s, C_PAPER, 1, C_INK, 2.4f * s, 3 * s);
+    RECT inner = {mx0 + (int)(4 * s), ly + (int)(5 * s), mx0 + mw - (int)(4 * s), lb - (int)(5 * s)};
     g_clip = inner;
     g_list_rect = inner;
     g_list_h = inner.bottom - inner.top;
     int y = inner.top + (int)(8 * s) - g_scroll;
-    int px = m + (int)(18 * s), pw = g_w - 2 * m - (int)(36 * s);
-    int rowh = (int)(58 * s), headh = (int)(44 * s);
+    int px = mx0 + (int)(18 * s), pw = mw - (int)(36 * s);
     if (g_page) y = paint_settings(dc, y, px, pw);
-    else for (int k = 0; k < MK_COUNT; k++) {
-        if (!kind_shown(k)) continue;
-        int cnt = kind_count(k);
-        swprintf(buf, 300, cnt ? L"%ls  (%d)" : L"%ls", KIND_TITLE[k], cnt);
-        int links_x = px + pw;
-        if (k >= MK_TACK || g_lib.game[0]) {
-            const wchar_t *fl = L"Open folder \x2192";
-            int fw = text_w(dc, fSmall, fl) + (int)(8 * s);
-            int fx = px + pw - fw, fy = y + (headh - (int)(26 * s)) / 2;
-            int hov = hovered(fx, fy, fw, (int)(26 * s));
-            text(dc, fSmall, hov ? C_INK : C_FADED, fx, fy, fw, (int)(26 * s), fl, DT_RIGHT | DT_VCENTER);
-            hit_add(fx, fy, fw, (int)(26 * s), H_FOLDER, k);
-            links_x = fx;
-            if (k == MK_BEPINEX && g_ncfg) {
-                const wchar_t *sl = L"Settings \x2192";
-                int sw = text_w(dc, fSmall, sl) + (int)(8 * s), sx = fx - sw - (int)(16 * s);
-                hov = hovered(sx, fy, sw, (int)(26 * s));
-                text(dc, fSmall, hov ? C_INK : C_FADED, sx, fy, sw, (int)(26 * s), sl, DT_RIGHT | DT_VCENTER);
-                hit_add(sx, fy, sw, (int)(26 * s), H_CFGLIST, 0);
-                links_x = sx;
+    else {
+        int shown = 0;
+        for (int c = CAT_ALL + 1; c < CAT_COUNT; c++) {
+            if (g_tab != CAT_ALL && c != g_tab) continue;
+            int any = 0;
+            for (int i = 0; i < g_lib.n && !any; i++) {
+                Mod *md = &g_lib.mods[i];
+                any = md->cat == c && !md->hidden && name_matches(md->name, md->info);
             }
-            if (k == MK_OTHER) {
-                const wchar_t *gl = L"Get ReShade \x2192";
-                int gw = text_w(dc, fSmall, gl) + (int)(8 * s), gx = fx - gw - (int)(16 * s);
-                hov = hovered(gx, fy, gw, (int)(26 * s));
-                text(dc, fSmall, hov ? C_INK : C_FADED, gx, fy, gw, (int)(26 * s), gl, DT_RIGHT | DT_VCENTER);
-                hit_add(gx, fy, gw, (int)(26 * s), H_GETRS, 0);
-                links_x = gx;
+            if (!any) continue;
+            if (g_tab == CAT_ALL) { /* All mods: a small heading per tab */
+                int headh = (int)(36 * s);
+                if (shown) y += (int)(10 * s);
+                swprintf(buf, 300, L"%ls  (%d)", CAT_TITLE[c], cat_count(c));
+                text(dc, fHead, C_INK, px, y, pw, headh, buf, DT_LEFT | DT_VCENTER);
+                shape(px, y + headh - 3 * s, pw, 2 * s, 1 * s, C_INK, 0.5f, 0, 0, 0);
+                y += headh + (int)(4 * s);
+            }
+            for (int i = 0; i < g_lib.n; i++) {
+                Mod *md = &g_lib.mods[i];
+                if (md->cat != c || md->hidden || !name_matches(md->name, md->info)) continue;
+                y = paint_row(dc, i, px, pw, y);
+                shown++;
             }
         }
-        text(dc, fHead, C_INK, px, y, links_x - px - (int)(10 * s), headh, buf, DT_LEFT | DT_VCENTER);
-        /* ink line under the heading */
-        shape(px, y + headh - 3 * s, pw, 2.4f * s, 1 * s, C_INK, 0.7f, 0, 0, 0);
-        y += headh + (int)(4 * s);
-        if (k == MK_BEPINEX && !g_lib.bepinex) { /* BepInEx mods cant run w/o BepInEx */
-            y += (int)(6 * s);
-            y += text_wrap(dc, fBody, C_RED, px + (int)(4 * s), y, pw - (int)(8 * s), L"BepInEx isn't installed, so these mods can't run yet.", DT_LEFT);
-            y += (int)(2 * s);
-            y += text_wrap(dc, fSmall, C_FADED, px + (int)(4 * s), y, pw - (int)(8 * s),
-                           L"Press Get BepInEx to download the right one, then drag that zip onto HoofMods.", DT_LEFT);
-            const wchar_t *gl = L"Get BepInEx \x2192";
-            int gw = text_w(dc, fBtn, gl) + (int)(8 * s), gh = (int)(28 * s), gx = px + (int)(4 * s), gy = y + (int)(4 * s);
-            int hov = hovered(gx, gy, gw, gh);
-            text(dc, fBtn, hov ? C_INK : C_RED, gx, gy, gw, gh, gl, DT_LEFT | DT_VCENTER);
-            hit_add(gx, gy, gw, gh, H_GETBEP, 0);
-            y = gy + gh + (int)(10 * s);
-        }
-        if (k == MK_BEPINEX && g_lib.bepinex) { /* BepInEx itself */
-            int on = g_lib.bep_on;
-            COLORREF nc = on ? C_INK : C_FADED;
-            int tx0 = px + (int)(6 * s), tw = pw - (int)(150 * s);
-            const wchar_t *bi = on ? L"Starts with the game, with its log window" : L"Turned off, the game starts without BepInEx and its mods";
-            int hn = text_h(dc, fBody, tw, L"BepInEx"), hi = text_h(dc, fSmall, tw, bi);
-            int rh = hn + hi + (int)(20 * s);
-            if (rh < rowh) rh = rowh;
-            if (hovered(px, y, pw, rh) && g_my >= g_clip.top && g_my < g_clip.bottom)
-                shape(px - 6 * s, y + 3 * s, pw + 12 * s, rh - 6 * s, 8 * s, C_INK, 0.04f, 0, 0, 0);
-            int ty0 = y + (rh - hn - hi - (int)(3 * s)) / 2;
-            text_wrap(dc, fBody, nc, tx0, ty0, tw, L"BepInEx", DT_LEFT);
-            text_wrap(dc, fSmall, C_FADED, tx0, ty0 + hn + (int)(3 * s), tw, bi, DT_LEFT);
-            int tx = px + pw - (int)(60 * s), ty = y + (rh - (int)(28 * s)) / 2;
-            text(dc, fSmall, nc, tx - (int)(60 * s), ty, (int)(52 * s), (int)(28 * s), on ? L"On" : L"Off", DT_RIGHT | DT_VCENTER);
-            toggle(tx, ty, on);
-            hit_add(tx - (int)(70 * s), y, (int)(130 * s), rh, H_BEPSW, 0);
-            y += rh;
-        }
-        if (!cnt) {
-            y += (int)(6 * s);
-            y += text_wrap(dc, fSmall, C_FADED, px + (int)(4 * s), y, pw - (int)(8 * s), EMPTY_HINT[k], DT_LEFT);
-            y += (int)(20 * s);
-            continue;
-        }
-        for (int i = 0; i < g_lib.n; i++) {
-            Mod *md = &g_lib.mods[i];
-            if (md->kind != k || md->hidden) continue;
-            COLORREF nc = md->enabled ? C_INK : C_FADED;
-            int tx0 = px + (int)(6 * s), box = (int)(42 * s);
-            int thumbs = k == MK_TACK || k == MK_CLOTHES;
-            if (thumbs) tx0 += box + (int)(12 * s);
-            int tx = px + pw - (int)(60 * s);       /* the switch */
-            int rw = (int)(76 * s), rx = tx - (int)(156 * s); /* Remove, left of the On/Off label */
-            int tw = rx - (int)(10 * s) - tx0;      /* text never goes under Remove */
-            const wchar_t *info = md->info[0]     ? md->info
-                                  : md->enabled   ? L""
-                                  : k == MK_DLL   ? L"Turned off, won't start with the game"
-                                                  : L"Turned off, stored safely by HoofMods";
-            int hn = text_h(dc, fBody, tw, md->name), hi = text_h(dc, fSmall, tw, info);
-            int rh = hn + (hi ? hi + (int)(3 * s) : 0) + (int)(20 * s);
-            if (rh < rowh) rh = rowh;
-            if (i == g_sel) shape(px - 6 * s, y + 3 * s, pw + 12 * s, rh - 6 * s, 8 * s, C_INK, 0.07f, C_INK, 1.6f * s, 0);
-            else if (hovered(px, y, pw, rh) && g_my >= g_clip.top && g_my < g_clip.bottom)
-                shape(px - 6 * s, y + 3 * s, pw + 12 * s, rh - 6 * s, 8 * s, C_INK, 0.04f, 0, 0, 0);
-            if (thumbs) {
-                wchar_t pic[MAX_PATH];
-                int bx0 = px + (int)(6 * s), by0 = y + (rh - box) / 2;
-                if (lib_preview_path(&g_lib, i, pic)) draw_thumb(bx0, by0, box, pic, md->enabled);
-                else shape(bx0, by0, box, box, 7 * s, C_PAPER, 1, C_FADED, 1.2f * s, 0);
-            }
-            int ty0 = y + (rh - hn - (hi ? hi + (int)(3 * s) : 0)) / 2;
-            text_wrap(dc, fBody, nc, tx0, ty0, tw, md->name, DT_LEFT);
-            COLORREF ic = wcsstr(md->info, L"Failed") || wcsstr(md->info, L"twice") ? C_RED : C_FADED;
-            if (hi) text_wrap(dc, fSmall, ic, tx0, ty0 + hn + (int)(3 * s), tw, info, DT_LEFT);
-            int ty = y + (rh - (int)(28 * s)) / 2;
-            text(dc, fSmall, nc, tx - (int)(60 * s), ty, (int)(52 * s), (int)(28 * s), md->enabled ? L"On" : L"Off", DT_RIGHT | DT_VCENTER);
-            toggle(tx, ty, md->enabled);
-            /* Remove is always there so ppl can find it, just quieter until you point at it */
-            int rhov = hovered(rx, ty, rw, (int)(28 * s)) && g_my >= g_clip.top && g_my < g_clip.bottom;
-            if (rhov || i == g_sel) shape(rx, ty, rw, (int)(28 * s), 8 * s, C_PAPER, 1, rhov ? C_RED : C_FADED, 1.4f * s, 0);
-            text(dc, fSmall, rhov ? C_RED : C_FADED, rx, ty, rw, (int)(28 * s), L"Remove", DT_CENTER | DT_VCENTER);
-            hit_add(px, y, rx - px, rh, H_ROW, i);
-            hit_add(rx, ty, rw, (int)(28 * s), H_REMOVE, i);
-            hit_add(tx - (int)(70 * s), y, (int)(130 * s), rh, H_TOGGLE, i);
-            y += rh;
+        if (!shown) {
+            y += (int)(10 * s);
+            if (g_search[0]) swprintf(buf, 300, L"Nothing here matches \x201C%ls\x201D.", g_search);
+            y += text_wrap(dc, fSmall, C_FADED, px + (int)(4 * s), y, pw - (int)(8 * s), g_search[0] ? buf : EMPTY_HINT[g_tab], DT_LEFT);
         }
         y += (int)(16 * s);
     }
@@ -920,12 +1049,11 @@ static void paint(HDC wdc) {
     /* footer */
     {
         int fy = g_h - fbh - (int)(18 * s);
-        int x3 = g_w - m - fbw;
+        int x3 = mx0 + mw - fbw;
         button(dc, x3, fy, fbw, fbh, flabels[0], H_START, 0, 1);
         button(dc, x3 - fbw - fgap, fy, fbw, fbh, flabels[1], H_ADD, 0, 0);
-        button(dc, x3 - 2 * (fbw + fgap), fy, fbw, fbh, flabels[2], H_REFRESH, 0, 0);
-        if (msg_above) text_wrap(dc, fSmall, fcol, m + (int)(4 * s), fy - mh - (int)(10 * s), mw, fmsg, DT_LEFT);
-        else text_wrap(dc, fSmall, fcol, m + (int)(4 * s), fy + (fbh - mh) / 2, mw, fmsg, DT_LEFT);
+        if (msg_above) text_wrap(dc, fSmall, fcol, mx0 + (int)(4 * s), fy - fmh - (int)(10 * s), fmw, fmsg, DT_LEFT);
+        else text_wrap(dc, fSmall, fcol, mx0 + (int)(4 * s), fy + (fbh - fmh) / 2, fmw, fmsg, DT_LEFT);
     }
 
     if (g_pop_active) paint_popup(dc);
@@ -1100,13 +1228,15 @@ static void do_toggle(int i) {
     Mod *m = &g_lib.mods[i];
     wchar_t err[256], name[128];
     wcscpy(name, m->name);
-    int on = !m->enabled, backed = 0;
+    int on = !m->enabled, backed = 0, kind = m->kind;
     if (!on && !check_in_use(i, L"turn off", &backed)) return;
     if (!lib_set_enabled(&g_lib, i, on, err, 256)) {
         say(1, L"%ls", err);
     } else {
         say(0, L"%ls turned %ls.%ls%ls", name, on ? L"on" : L"off", backed ? L" Your saves were backed up first." : L"",
-            lib_game_running() ? L" Restart the game to see the change." : L"");
+            !lib_game_running() ? L""
+            : lib_live(&g_lib, kind) ? (on ? L" It shows up in the game in a few seconds." : L" It leaves the shop in a few seconds, anything you own stays till you restart.")
+            : L" Restart the game to see the change.");
     }
     InvalidateRect(g_wnd, NULL, FALSE);
 }
@@ -1188,13 +1318,56 @@ static void do_remove(int i) {
     if (popup(0, title, q, L"Remove", L"Cancel", NULL) != 1) return;
     int backed = 0;
     if (!check_in_use(i, L"remove", &backed)) return;
-    if (lib_uninstall(&g_lib, i, err, 256)) say(0, L"%ls removed.%ls", name, backed ? L" Your saves were backed up first." : L"");
+    int kind = g_lib.mods[i].kind;
+    if (lib_uninstall(&g_lib, i, err, 256))
+        say(0, L"%ls removed.%ls%ls", name, backed ? L" Your saves were backed up first." : L"",
+            lib_game_running() && lib_live(&g_lib, kind) ? L" It leaves the shop in a few seconds, anything you own stays till you restart." : L"");
     else say(1, L"%ls", err);
     g_sel = -1;
     refresh();
 }
 
 /* only asked when we cant tell from the files if its tack or clothes */
+/* a popup w/ a list to pick from, gives back which one or minus 1 for Cancel */
+static int pick(const wchar_t *title, const wchar_t *body, const wchar_t **items, int n, int cur) {
+    if (n > 8) n = 8;
+    for (int j = 0; j < n; j++) wcsncpy(g_pop_list[j], items[j], 47);
+    g_pop_nlist = n;
+    g_pop_cur = cur;
+    int r = popup(0, title, body, L"Cancel", NULL, NULL);
+    g_pop_nlist = 0;
+    return r >= 100 ? r - 100 : -1;
+}
+
+/* HoofMods guessed the wrong tab for a mod, let the player put it where they want */
+static void do_move(int i) {
+    if (i < 0 || i >= g_lib.n) return;
+    Mod *m = &g_lib.mods[i];
+    const wchar_t *items[8];
+    int n = 0, cur = -1;
+    for (int c = CAT_FIRST_PICK; c <= CAT_LAST_PICK; c++) {
+        if (m->cat_set && m->cat == c) cur = n;
+        items[n++] = CAT_TITLE[c];
+    }
+    items[n++] = L"Let HoofMods pick";
+    if (!m->cat_set) cur = n - 1;
+    wchar_t title[180], name[128], id[MAX_PATH];
+    wcscpy(name, m->name);
+    wcscpy(id, m->id);
+    ModKind kind = m->kind;
+    swprintf(title, 180, L"Where does %ls go?", name);
+    int r = pick(title, L"Pick the tab it shows up in. HoofMods remembers it.", items, n, cur);
+    if (r < 0) return;
+    lib_set_category(&g_lib, i, r == n - 1 ? -1 : CAT_FIRST_PICK + r);
+    g_sel = -1;
+    for (int j = 0; j < g_lib.n; j++) /* the list got sorted again, find it */
+        if (g_lib.mods[j].kind == kind && !wcscmp(g_lib.mods[j].id, id)) {
+            g_sel = j;
+            say(0, L"%ls is in %ls now.", name, CAT_TITLE[g_lib.mods[j].cat]);
+        }
+    InvalidateRect(g_wnd, NULL, FALSE);
+}
+
 static int ask_kind(void *ctx, const wchar_t *what) {
     (void)ctx;
     wchar_t q[400];
@@ -1269,6 +1442,8 @@ static void offer_twin(wchar_t *msg, int msgn) {
 static void install_paths(wchar_t **paths, int n) {
     wchar_t msg[300] = L"";
     int ok = 0, fail = 0, first_loose = -1;
+    int before[CAT_COUNT];
+    for (int k = 0; k < CAT_COUNT; k++) before[k] = cat_count(k);
     for (int i = 0; i < n; i++) {
         if (is_loose_file(paths[i])) {
             if (first_loose < 0) first_loose = i;
@@ -1308,6 +1483,13 @@ static void install_paths(wchar_t **paths, int n) {
     if (ok == 1) say(0, L"%ls", msg);
     else say(0, L"Installed %d mods.", ok);
     refresh();
+    /* show the tab the new stuff landed in, unless its the one ur already on */
+    if (before[g_tab] == cat_count(g_tab))
+        for (int k = 1; k < CAT_COUNT; k++)
+            if (cat_count(k) > before[k]) {
+                show_tab(k);
+                break;
+            }
 }
 
 static void do_add(void) {
@@ -1359,6 +1541,17 @@ static void go_page(int p) {
     if (p < 2 && g_page == 2) cfg_free(&g_cfg);
     g_page = p;
     g_scroll = 0;
+    InvalidateRect(g_wnd, NULL, FALSE);
+}
+
+static void show_tab(int k) {
+    if (k < 0 || k >= CAT_COUNT) return;
+    if (g_page) go_page(0);
+    if (k != g_tab) g_search[0] = 0;
+    g_tab = k;
+    g_scroll = 0;
+    g_sel = -1;
+    save_look();
     InvalidateRect(g_wnd, NULL, FALSE);
 }
 
@@ -1476,6 +1669,9 @@ static void activate(int h) {
     switch (t->type) {
     case H_BACK: go_page(g_page == 3 ? 0 : g_page - 1); break;
     case H_LOOK: go_page(3); break;
+    case H_TAB: show_tab(t->arg); break;
+    case H_SEARCH: g_search_on = 1; InvalidateRect(g_wnd, NULL, FALSE); break;
+    case H_CLEARSEARCH: g_search[0] = 0; g_scroll = 0; g_search_on = 0; InvalidateRect(g_wnd, NULL, FALSE); break;
     case H_UPDATE: ask_update(); break;
     case H_GETBEP: ShellExecuteW(NULL, L"open", L"https://builds.bepinex.dev/projects/bepinex_be/793/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.793%2Bdbc82f0.zip", NULL, NULL, SW_SHOWNORMAL); break;
     case H_GETRS: if (HM_RESHADE_URL[0]) ShellExecuteW(NULL, L"open", HM_RESHADE_URL, NULL, NULL, SW_SHOWNORMAL); break;
@@ -1535,6 +1731,7 @@ static void activate(int h) {
     case H_CFG_EDIT: edit_begin(h); break;
     case H_TOGGLE: g_sel = t->arg; do_toggle(t->arg); break;
     case H_REMOVE: do_remove(t->arg); break;
+    case H_MOVE: do_move(t->arg); break;
     case H_ADD: do_add(); break;
     case H_ROW: g_sel = t->arg; InvalidateRect(g_wnd, NULL, FALSE); break;
     case H_FOLDER: lib_open_folder(&g_lib, t->arg); break;
@@ -1797,7 +1994,7 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         /* small enough for a 1280x720 screen even w/ big text, big enough that the layout still makes sense */
         MINMAXINFO *mm = (MINMAXINFO *)lp;
-        LONG mx = (LONG)(680 * s), my = (LONG)(480 * s);
+        LONG mx = (LONG)(760 * s), my = (LONG)(520 * s);
         MONITORINFO mi = {sizeof mi};
         if (GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) {
             LONG ww = mi.rcWork.right - mi.rcWork.left, wh = mi.rcWork.bottom - mi.rcWork.top;
@@ -1824,7 +2021,15 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) return 1;
         break;
-    case WM_LBUTTONUP: activate(hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))); return 0;
+    case WM_LBUTTONUP: {
+        int h = hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (g_search_on && (h < 0 || (g_hits[h].type != H_SEARCH && g_hits[h].type != H_CLEARSEARCH))) {
+            g_search_on = 0; /* clicked somewhere else, done typing */
+            InvalidateRect(w, NULL, FALSE);
+        }
+        activate(h);
+        return 0;
+    }
     case WM_MOUSEWHEEL:
         if (g_pop_active) return 0;
         if (g_edit) SetFocus(w);
@@ -1832,7 +2037,47 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         clamp_scroll();
         InvalidateRect(w, NULL, FALSE);
         return 0;
+    case WM_CHAR:
+        if (!g_search_on || g_pop_active) return 0;
+        if (wp == 8) { /* backspace */
+            size_t l = wcslen(g_search);
+            if (l) g_search[l - 1] = 0;
+        } else if (wp >= 32 && wcslen(g_search) < 60) {
+            size_t l = wcslen(g_search);
+            g_search[l] = (wchar_t)wp;
+            g_search[l + 1] = 0;
+        }
+        g_scroll = 0;
+        InvalidateRect(w, NULL, FALSE);
+        return 0;
     case WM_KEYDOWN:
+        if (!g_pop_active && !g_page && wp == 'F' && GetKeyState(VK_CONTROL) < 0) { /* Ctrl+F jumps into the search box */
+            g_search_on = 1;
+            InvalidateRect(w, NULL, FALSE);
+            return 0;
+        }
+        if (!g_pop_active && wp == VK_TAB && GetKeyState(VK_CONTROL) < 0) { /* Ctrl+Tab goes thru the tabs */
+            int dir = GetKeyState(VK_SHIFT) < 0 ? CAT_COUNT - 1 : 1, k = g_tab;
+            do k = (k + dir) % CAT_COUNT;
+            while (!cat_shown(k) && k != g_tab);
+            show_tab(k);
+            return 0;
+        }
+        if (g_search_on) { /* typing in the search box: Esc clears it, Enter is done, space + Delete are just typing */
+            if (wp == VK_ESCAPE) {
+                if (g_search[0]) g_search[0] = 0, g_scroll = 0;
+                else g_search_on = 0;
+                InvalidateRect(w, NULL, FALSE);
+                return 0;
+            }
+            if (wp == VK_RETURN) {
+                g_search_on = 0;
+                InvalidateRect(w, NULL, FALSE);
+                return 0;
+            }
+            if (wp == VK_SPACE || wp == VK_DELETE || wp == VK_BACK) return 0;
+            if (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT) g_search_on = 0;
+        }
         /* keyboard moves the same highlight as the controller */
         if (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT) {
             g_mx = g_my = -1;
@@ -1883,7 +2128,7 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 /* starting size, never bigger than the screen (big text on a small laptop) */
 static void start_size(int *w, int *h) {
     RECT wa;
-    *w = (int)(860 * s), *h = (int)(680 * s);
+    *w = (int)(1000 * s), *h = (int)(700 * s);
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
         if (*w > wa.right - wa.left) *w = wa.right - wa.left;
         if (*h > wa.bottom - wa.top) *h = wa.bottom - wa.top;
