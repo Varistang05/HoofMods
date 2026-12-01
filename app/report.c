@@ -317,6 +317,18 @@ static void add_appdata(Zip *z, const wchar_t *name, const char *zfolder) {
     add_dir(z, dir, LOG_EXT, zf);
 }
 
+/* tries the name as is and w/o spaces, bc HoofMods names the dll after the mod ("Busy Stud.dll")
+   but the mod logs to %LOCALAPPDATA%\BusyStud */
+static void add_appdata_any(Zip *z, const wchar_t *name, const char *zfolder) {
+    add_appdata(z, name, zfolder);
+    wchar_t nm[MAX_PATH];
+    int k = 0;
+    for (const wchar_t *c = name; *c && k < MAX_PATH - 1; c++)
+        if (*c != L' ') nm[k++] = *c;
+    nm[k] = 0;
+    add_appdata(z, nm, zfolder);
+}
+
 static void add_code_mods(Zip *z, Lib *L) {
     g_nseen = 0;
     if (!L->game[0]) return;
@@ -335,7 +347,7 @@ static void add_code_mods(Zip *z, Lib *L) {
             wchar_t dir[MAX_PATH], dpat[MAX_PATH];
             swprintf(dir, MAX_PATH, L"%ls\\%ls", mods, fd.cFileName);
             add_dir(z, dir, LOG_EXT, zf);
-            add_appdata(z, fd.cFileName, zf);
+            add_appdata_any(z, fd.cFileName, zf);
             /* mods often log to a folder named after their dll, like BusyStud.dll -> %LOCALAPPDATA%\BusyStud */
             swprintf(dpat, MAX_PATH, L"%ls\\*.dll", dir);
             WIN32_FIND_DATAW dd;
@@ -346,7 +358,7 @@ static void add_code_mods(Zip *z, Lib *L) {
                     wcscpy(base, dd.cFileName);
                     wchar_t *dot = wcsrchr(base, L'.');
                     if (dot) *dot = 0;
-                    add_appdata(z, base, zf);
+                    add_appdata_any(z, base, zf);
                 } while (FindNextFileW(hd, &dd));
                 FindClose(hd);
             }
@@ -357,16 +369,10 @@ static void add_code_mods(Zip *z, Lib *L) {
     for (int i = 0; i < L->n; i++) {
         Mod *m = &L->mods[i];
         if (m->kind != MK_DLL || m->id[0] != L'@') continue;
-        wchar_t nm[128];
-        int k = 0;
-        for (const wchar_t *c = m->name; *c && k < 127; c++)
-            if (*c != L' ') nm[k++] = *c;
-        nm[k] = 0;
         char zf[300], u[200];
         WideCharToMultiByte(CP_UTF8, 0, m->name, -1, u, sizeof u, NULL, NULL);
         snprintf(zf, sizeof zf, "mods/%s (game folder)", u);
-        add_appdata(z, m->name, zf);
-        add_appdata(z, nm, zf);
+        add_appdata_any(z, m->name, zf);
     }
 }
 

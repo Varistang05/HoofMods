@@ -1,7 +1,7 @@
 #pragma once
 /* fill these in b4 uploading */
 
-#define HM_VERSION_TEXT L"1.1.8" /* change FILEVERSION and "FileVersion" in app.rc too */
+#define HM_VERSION_TEXT L"1.1.9" /* change FILEVERSION and "FileVersion" in app.rc too */
 
 /* "Whats new" popup ppl see once after updating, one bullet per line */
 #define HM_WHATS_NEW L"\x2022 Bug fixes and small improvements"
